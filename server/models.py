@@ -235,6 +235,7 @@ class ProjectCreate(BaseModel):
     output_type: OutputType = OutputType.VIDEO
     start_time: Optional[float] = None
     end_time: Optional[float] = None
+    spoken_langs: list[str] = []
 
 
 class ProjectUpdate(BaseModel):
@@ -248,6 +249,8 @@ class ProjectUpdate(BaseModel):
     output_type: Optional[OutputType] = None
     start_time: Optional[float] = None
     end_time: Optional[float] = None
+    # Languages spoken in the video; limits what local transcription picks from.
+    spoken_langs: Optional[list[str]] = None
 
 
 class ProjectResponse(BaseModel):
@@ -256,6 +259,7 @@ class ProjectResponse(BaseModel):
     description: str
     source_lang: str
     target_langs: list[str]
+    spoken_langs: list[str] = []
     subtitles: bool
     output_type: str
     start_time: Optional[float] = None

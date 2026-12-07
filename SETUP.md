@@ -241,9 +241,16 @@ be changed per range. The result is saved with the project.
 - `pip install -r requirements.txt` (adds `faster-whisper`). The first run
   downloads the model; set `WHISPER_MODEL` (`tiny`, `base`, `small` (default),
   `medium`). `small` needs about 2 GB RAM on CPU.
-- Language is read from Whisper's per-chunk detection, cross-checked against
-  the writing system of the text. Languages sharing a script (e.g. Arabic/Urdu)
-  rely on Whisper alone, and a sentence that switches language mid-way gets one label.
+- **Spoken in this video** (above the transcript): add the languages you expect
+  (e.g. Malayalam + Arabic). Whisper then chooses only among those for each chunk,
+  which stops it guessing Hindi or Sinhala. Leave it empty for any language.
+  Saved with the project (`spoken_langs`).
+- Each segment's label is Whisper's language report for its chunk. The text's
+  writing system is not used to relabel it (a weak model prints the wrong script
+  for languages it can't write); it only breaks a near tie between Whisper's top
+  two languages, or labels imported transcripts that have no report. A chunk that
+  switches language mid-way gets one label. Small models transcribe Malayalam
+  poorly even when the language is right; use `medium`/`large-v3` for readable text.
 
 | Route | Purpose |
 | --- | --- |

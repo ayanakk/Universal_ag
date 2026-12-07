@@ -1,10 +1,9 @@
 """Work out which language each transcript segment is in, and group the
 segments into contiguous language ranges for the timeline.
 
-Two signals are combined: the language a speech model reported (when there is
-one) and the writing system of the text. Script is decisive when it points at
-a single language (Malayalam script is Malayalam), and is a sanity check when
-it is shared (Arabic script is Arabic, Urdu, Persian ...).
+The language a speech model reported is what labels a segment. The writing
+system of the text is only a fallback when there is no model report (imported
+transcripts) and a tie-break when the model's top two languages are close.
 """
 
 from __future__ import annotations
@@ -90,25 +89,42 @@ def _norm(lang: Optional[str]) -> Optional[str]:
 
 
 def resolve_lang(text: Optional[str], hint: Optional[str] = None) -> str:
-    """Best language for a segment from its text and an optional model hint."""
+    """Language of a segment.
+
+    A model hint is trusted: it comes from listening to the audio. The text is
+    no guide when the model is weak in a language (it can print Devanagari or
+    Sinhala for Malayalam speech), so the script is only used when there is no
+    hint at all, as with an imported dubbing transcript.
+    """
     hint = _norm(hint)
+    if hint and hint != UNKNOWN:
+        return hint
+
     script = script_of(text or "")
-
-    if script is None:  # nothing readable, trust the model
-        return hint or UNKNOWN
-
+    if script is None:
+        return UNKNOWN
     candidates = SCRIPT_LANGS.get(script)
     if candidates:
-        if hint in candidates:
-            return hint  # model and script agree
         if len(candidates) == 1:
             return next(iter(candidates))  # script alone settles it
-        return _DEFAULT_LANG.get(script, UNKNOWN)  # shared script, model disagrees
+        return _DEFAULT_LANG.get(script, UNKNOWN)  # shared script, no model to ask
+    return UNKNOWN  # Latin and the like: only a model can tell
 
-    if script == "latin":
-        # Latin covers dozens of languages; only the model can tell them apart.
-        return hint if hint and hint not in _non_latin_langs() else UNKNOWN
-    return hint or UNKNOWN
+
+def break_tie(candidates: list[tuple[str, float]], text: Optional[str], margin: float = 0.15) -> str:
+    """Pick between the model's two likeliest languages (best first).
+
+    Normally the best. When the two are nearly level and the text is written
+    in a script that only the runner-up uses, the runner-up is the better call.
+    """
+    best = candidates[0][0]
+    if len(candidates) < 2 or candidates[0][1] - candidates[1][1] > margin:
+        return best
+    langs = SCRIPT_LANGS.get(script_of(text or "") or "", set())
+    runner = candidates[1][0]
+    if langs and best not in langs and runner in langs:
+        return runner
+    return best
 
 
 def _non_latin_langs() -> set[str]:
@@ -138,19 +154,28 @@ def build_ranges(segments: list[TranscriptSegment]) -> list[dict]:
         else:
             groups.append([seg])
 
+    first = [g[0].start_s for g in groups]
+    last = [max(s.end_s for s in g) for g in groups]  # segments can overlap
+    # Boundary i sits between group i and i+1. Overlapping speech would put it
+    # before the group's own start, so keep the boundaries in order and inside
+    # the groups they separate.
+    bounds: list[float] = []
+    for i in range(len(groups) - 1):
+        b = (last[i] + first[i + 1]) / 2
+        lo = max(first[i], bounds[-1] if bounds else first[i])
+        b = min(max(b, lo), max(last[i + 1], lo))
+        bounds.append(b)
+
     ranges: list[dict] = []
     for i, group in enumerate(groups):
-        start, end = group[0].start_s, group[-1].end_s
-        if i > 0:
-            start = (groups[i - 1][-1].end_s + start) / 2
-        if i < len(groups) - 1:
-            end = (end + groups[i + 1][0].start_s) / 2
+        start = bounds[i - 1] if i > 0 else first[i]
+        end = bounds[i] if i < len(groups) - 1 else last[i]
         ranges.append(
             {
                 "id": f"r{i}",
                 "lang": group[0].lang or UNKNOWN,
                 "start": round(start, 3),
-                "end": round(end, 3),
+                "end": round(max(start, end), 3),
                 "segment_ids": [s.id for s in group],
                 "selected": True,
             }

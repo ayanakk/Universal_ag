@@ -31,6 +31,7 @@ _PROJECT_COLUMNS = (
     "video_size",
     "last_job_id",
     "analysis",
+    "spoken_langs",
 )
 
 _SCHEMA = """
@@ -50,6 +51,7 @@ CREATE TABLE IF NOT EXISTS projects (
     video_size     INTEGER,
     last_job_id    TEXT,
     analysis       TEXT,
+    spoken_langs   TEXT NOT NULL DEFAULT '[]',
     created_at     TEXT NOT NULL,
     updated_at     TEXT NOT NULL
 );
@@ -92,6 +94,8 @@ def init_db() -> None:
         cols = {r["name"] for r in c.execute("PRAGMA table_info(projects)")}
         if "analysis" not in cols:
             c.execute("ALTER TABLE projects ADD COLUMN analysis TEXT")
+        if "spoken_langs" not in cols:
+            c.execute("ALTER TABLE projects ADD COLUMN spoken_langs TEXT NOT NULL DEFAULT '[]'")
 
 
 def fail_interrupted_jobs() -> int:
@@ -132,13 +136,14 @@ def fail_interrupted_analyses() -> int:
 def _project_from_row(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
     d["target_langs"] = json.loads(d["target_langs"])
+    d["spoken_langs"] = json.loads(d.get("spoken_langs") or "[]")
     d["subtitles"] = bool(d["subtitles"])
     d["analysis"] = json.loads(d["analysis"]) if d.get("analysis") else None
     return d
 
 
 def _encode(field: str, value: Any) -> Any:
-    if field == "target_langs":
+    if field in ("target_langs", "spoken_langs"):
         return json.dumps(value)
     if field == "subtitles":
         return 1 if value else 0

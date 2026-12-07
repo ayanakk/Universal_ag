@@ -15,6 +15,7 @@ import uuid
 from typing import Callable, Optional
 
 from server.models import TranscriptSegment
+from server.services.langdetect import break_tie
 
 DEFAULT_MODEL = "small"
 MAX_CHUNK_S = 25.0  # Whisper works on 30 s windows
@@ -112,10 +113,13 @@ def _transcribe_blocking(
             raise TranscribeCancelled()
         chunk = audio[int(c_start * SAMPLE_RATE) : int(c_end * SAMPLE_RATE)]
         lang, _prob, probs = model.detect_language(chunk)
-        if allowed_langs:
-            # Pick the likeliest of the languages the user expects.
-            scores = dict(probs) if probs else {}
-            lang = max(allowed_langs, key=lambda l: scores.get(l, 0.0))
+        scores = dict(probs) if probs else {}
+        # Only the languages the user said are spoken (when any are known to Whisper).
+        pool = [l for l in (allowed_langs or []) if l in scores] or list(scores)
+        ranked = sorted(pool, key=lambda l: -scores[l])[:2]
+        if ranked:
+            lang = ranked[0]
+        cands = [(l, scores[l]) for l in ranked]
 
         parts, _info = model.transcribe(
             chunk, language=lang, beam_size=5, vad_filter=False,
@@ -132,7 +136,7 @@ def _transcribe_blocking(
                     start_s=round(c_start + part.start, 3),
                     end_s=round(c_start + part.end, 3),
                     source_text=text,
-                    lang=lang,
+                    lang=break_tie(cands, text) if len(cands) > 1 else lang,
                 )
             )
         done += c_end - c_start

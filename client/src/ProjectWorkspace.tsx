@@ -682,6 +682,11 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
             onSelection={setSelection}
             langName={nameOf}
             langOptions={SOURCE_LANGUAGES.filter((l) => l.code !== 'auto')}
+            spokenLangs={project.spoken_langs ?? []}
+            onSpokenChange={(langs) => {
+              onProjectChange({ ...project, spoken_langs: langs });
+              api.updateProject(project.id, { spoken_langs: langs }).then(onProjectChange).catch(() => {});
+            }}
             player={
               <div className="player" ref={playerRef}>
                 <div className="player-info">

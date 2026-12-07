@@ -4,6 +4,7 @@ export type Project = {
   description: string;
   source_lang: string;
   target_langs: string[];
+  spoken_langs: string[];
   subtitles: boolean;
   output_type: 'video' | 'audio';
   start_time: number | null;
@@ -20,7 +21,7 @@ export type Project = {
 export type ProjectSettings = Partial<
   Pick<
     Project,
-    'name' | 'description' | 'source_lang' | 'target_langs' | 'subtitles' | 'output_type' | 'start_time' | 'end_time'
+    'name' | 'description' | 'source_lang' | 'target_langs' | 'spoken_langs' | 'subtitles' | 'output_type' | 'start_time' | 'end_time'
   >
 >;
 

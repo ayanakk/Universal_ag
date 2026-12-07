@@ -28,16 +28,34 @@ def _segs(items=DUBBING_SEGMENTS):
 
 # ---- langdetect ------------------------------------------------------------
 
-def test_script_decides_when_unambiguous():
+def test_model_hint_wins_over_the_text_script():
+    # Whisper garbles Malayalam speech into other scripts; its language report is the better guide.
+    assert langdetect.resolve_lang("महताया अनिग्रह", hint="ml") == "ml"
+    assert langdetect.resolve_lang("بسم الله", hint="ml") == "ml"
+    assert langdetect.resolve_lang("യൂ", hint="ml-IN") == "ml"
+
+
+def test_script_is_the_fallback_without_a_hint():
     assert langdetect.resolve_lang("കാരുണ്യവാനായ") == "ml"
-    # model says Arabic but the text is Malayalam: script wins
-    assert langdetect.resolve_lang("കാരുണ്യവാനായ", hint="ar") == "ml"
-
-
-def test_shared_script_keeps_agreeing_model_hint():
     assert langdetect.resolve_lang("بسم الله") == "ar"
     assert langdetect.resolve_lang("یہ اردو ہے", hint="ur") == "ur"
-    assert langdetect.resolve_lang("بسم الله", hint="ml") == "ar"  # disagreeing hint dropped
+
+
+def test_script_breaks_a_close_tie_only():
+    pick = langdetect.break_tie
+    assert pick([("ml", 0.5), ("ar", 0.45)], "بسم الله") == "ar"        # close, text only fits Arabic
+    assert pick([("ml", 0.5), ("ar", 0.45)], "hello") == "ml"            # script says nothing
+    assert pick([("ml", 0.9), ("ar", 0.05)], "بسم الله") == "ml"         # not close: model wins
+    assert pick([("ar", 0.5), ("ml", 0.45)], "بسم الله") == "ar"         # best already fits
+    assert pick([("ml", 1.0)], "x") == "ml"
+
+
+def test_overlapping_segments_never_give_a_backwards_range():
+    mk = lambda i, a, b, l: TranscriptSegment(id=i, start_s=a, end_s=b, source_text="x", lang=l)
+    segs = [mk("1", 90, 105, "ml"), mk("2", 95, 100, "si"), mk("3", 96, 101, "ml"), mk("4", 101, 112, "he")]
+    ranges = langdetect.build_ranges(segs)
+    assert all(r["start"] <= r["end"] for r in ranges)
+    assert all(a["end"] <= b["start"] + 1e-6 for a, b in zip(ranges, ranges[1:]))  # in order, no overlap
 
 
 def test_latin_needs_the_model():
@@ -146,7 +164,7 @@ def test_transcribe_runs_in_background_with_mocked_whisper(client, tiny_video, m
     async def fake_duration(path): return 30.0
     async def fake_extract(video, out):
         open(out, "wb").write(b"wav"); return out
-    async def fake_whisper(wav, allowed=None, should_stop=None, on_progress=None):
+    async def fake_whisper(wav, allowed_langs=None, should_stop=None, on_progress=None):
         return [TranscriptSegment(id="x1", start_s=0, end_s=2, source_text="بسم الله", lang="ar"),
                 TranscriptSegment(id="x2", start_s=3, end_s=5, source_text="കാരുണ്യവാനായ", lang="ml")]
     monkeypatch.setattr(pr, "get_video_duration", fake_duration)
@@ -247,3 +265,57 @@ def test_whisper_pipeline_with_fake_model(tmp_path, monkeypatch):
     segs = w._transcribe_blocking(str(wav), ["ar", "ml"])  # 'en' not allowed
     assert [(s.lang, s.start_s, s.end_s) for s in segs] == [("ar", 1.5, 3.0), ("ml", 30.5, 32.0)]
     assert [langdetect.resolve_lang(s.source_text, s.lang) for s in segs] == ["ar", "ml"]
+
+
+def test_spoken_languages_are_saved_and_limit_whisper(client, tiny_video, monkeypatch):
+    import server.project_routes as pr
+    pid = _project_with_video(client, tiny_video)
+    assert client.get(f"/api/projects/{pid}").json()["spoken_langs"] == []
+    r = client.patch(f"/api/projects/{pid}", json={"spoken_langs": ["ml", "ar", "ml"]})
+    assert r.json()["spoken_langs"] == ["ml", "ar"]
+
+    seen = {}
+    async def fake_duration(path): return 10.0
+    async def fake_extract(video, out):
+        open(out, "wb").write(b"wav"); return out
+    async def fake_whisper(wav, allowed_langs=None, should_stop=None, on_progress=None):
+        seen["allowed"] = allowed_langs
+        return [TranscriptSegment(id="x", start_s=0, end_s=2, source_text="x", lang="ml")]
+    monkeypatch.setattr(pr, "get_video_duration", fake_duration)
+    monkeypatch.setattr(pr, "extract_audio_wav", fake_extract)
+    monkeypatch.setattr(pr.whisper_stt, "transcribe", fake_whisper)
+    client.post(f"/api/projects/{pid}/transcribe")
+    assert seen["allowed"] == ["ml", "ar"]
+    client.patch(f"/api/projects/{pid}", json={"spoken_langs": []})
+    client.post(f"/api/projects/{pid}/transcribe")
+    assert seen["allowed"] is None
+
+
+def test_whisper_labels_from_the_allowed_languages_only(tmp_path, monkeypatch):
+    import wave
+    import numpy as np
+    import faster_whisper.vad as vad
+    from server.services import whisper_stt as w
+
+    wav = tmp_path / "a.wav"
+    with wave.open(str(wav), "wb") as f:
+        f.setnchannels(1); f.setsampwidth(2); f.setframerate(16000)
+        f.writeframes(np.zeros(16000 * 10, dtype="int16").tobytes())
+
+    used = []
+
+    class Part:
+        start, end, text = 0.0, 1.0, "महताया"  # garbled script must not change the label
+
+    class Fake:
+        def detect_language(self, chunk):
+            return "pa", 0.5, [("pa", 0.5), ("ml", 0.3), ("ar", 0.1), ("en", 0.1)]
+        def transcribe(self, chunk, language=None, **kw):
+            used.append(language); return [Part()], None
+
+    monkeypatch.setattr(w, "_load_model", lambda: Fake())
+    monkeypatch.setattr(vad, "get_speech_timestamps", lambda a, o=None: [{"start": 16000, "end": 48000}])
+    segs = w._transcribe_blocking(str(wav), ["ml", "ar", "xx"])  # unknown codes are ignored
+    assert used == ["ml"] and [s.lang for s in segs] == ["ml"]
+    segs = w._transcribe_blocking(str(wav), None)
+    assert used[-1] == "pa"  # no list: Whisper's own choice

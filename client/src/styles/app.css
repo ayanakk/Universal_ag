@@ -1515,3 +1515,15 @@ button:disabled {
 .transcribe-progress { display: flex; flex-direction: column; gap: 6px; }
 .transcribe-progress .bar { height: 6px; background: var(--paper); border: 1px solid var(--rule); border-radius: 3px; overflow: hidden; }
 .transcribe-progress .bar > div { height: 100%; background: var(--signal); transition: width 0.6s; }
+
+.spoken { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.addlang { position: relative; }
+.addlang-btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; background: transparent; border: 1px dashed var(--ink-mute); color: var(--ink); font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em; cursor: pointer; transition: background 0.15s, border-color 0.15s; }
+.addlang-btn span { font-size: 14px; line-height: 1; color: var(--signal); }
+.addlang-btn:hover:not(:disabled), .addlang-btn[aria-expanded='true'] { border-style: solid; border-color: var(--signal); background: var(--signal-wash); }
+.addlang-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.addlang-pop { position: absolute; z-index: 20; top: calc(100% + 6px); left: 0; width: 250px; padding: 8px; display: flex; flex-direction: column; gap: 6px; background: var(--panel); border: 1px solid var(--ink); box-shadow: 4px 4px 0 0 var(--ink); }
+.addlang-list { max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; }
+.addlang-list button { display: flex; justify-content: space-between; align-items: baseline; padding: 7px 8px; background: none; border: none; text-align: left; font-size: 13px; color: var(--ink); cursor: pointer; }
+.addlang-list button:hover, .addlang-list button:focus-visible { background: var(--signal-wash); outline: none; }
+.addlang-list em { font-style: normal; font-family: var(--mono); font-size: 10.5px; color: var(--ink-mute); }

@@ -251,7 +251,7 @@ def test_a_cancelled_run_cannot_overwrite_later_state(app, tiny_video, monkeypat
     _upload(c, pid, tiny_video)
     started = []
 
-    async def fake_whisper(wav, allowed=None, should_stop=None, on_progress=None):
+    async def fake_whisper(wav, allowed_langs=None, should_stop=None, on_progress=None):
         started.append(should_stop() if should_stop else None)
         return [TranscriptSegment(id="x", start_s=0, end_s=1, source_text="بسم الله", lang="ar")]
     monkeypatch.setattr(pr.whisper_stt, "transcribe", fake_whisper)
@@ -410,7 +410,7 @@ def test_progress_is_saved_while_running(app, tiny_video, monkeypatch):
         open(out, "wb").write(b"wav"); return out
     seen = {}
 
-    async def fake_whisper(wav, allowed=None, should_stop=None, on_progress=None):
+    async def fake_whisper(wav, allowed_langs=None, should_stop=None, on_progress=None):
         on_progress(5.0, 20.0, 15.4)
         a = db.get_project(pid)["analysis"]
         seen.update(a["progress"], status=a["status"], prev="previous" in a)

@@ -45,7 +45,7 @@ def _to_response(p: dict[str, Any]) -> ProjectResponse:
     has_video = bool(p["video_path"] and os.path.isfile(p["video_path"]))
     return ProjectResponse(
         **{k: p[k] for k in (
-            "id", "name", "description", "source_lang", "target_langs", "subtitles",
+            "id", "name", "description", "source_lang", "target_langs", "spoken_langs", "subtitles",
             "output_type", "start_time", "end_time", "source_url", "video_filename",
             "video_size", "last_job_id", "created_at", "updated_at",
         )},
@@ -82,6 +82,7 @@ async def create_project(body: ProjectCreate):
         description=body.description.strip(),
         source_lang=body.source_lang,
         target_langs=list(dict.fromkeys(body.target_langs)),
+        spoken_langs=list(dict.fromkeys(body.spoken_langs)),
         subtitles=body.subtitles,
         output_type=body.output_type.value,
         start_time=body.start_time,
@@ -122,6 +123,8 @@ async def update_project(project_id: str, body: ProjectUpdate):
         changes["description"] = (changes["description"] or "").strip()
     if "target_langs" in changes:
         changes["target_langs"] = list(dict.fromkeys(changes["target_langs"]))
+    if "spoken_langs" in changes:
+        changes["spoken_langs"] = list(dict.fromkeys(changes["spoken_langs"] or []))
     if "output_type" in changes:
         changes["output_type"] = OutputType(changes["output_type"]).value
 
@@ -505,7 +508,8 @@ async def _run_transcribe(project_id: str, run_id: str) -> None:
                 db.update_project(project_id, analysis=a)
 
         segments = await whisper_stt.transcribe(
-            wav, should_stop=lambda: not current(), on_progress=progress)
+            wav, allowed_langs=project.get("spoken_langs") or None,
+            should_stop=lambda: not current(), on_progress=progress)
         analysis = _build_analysis(segments, duration, "whisper")
     except whisper_stt.TranscribeCancelled:
         return

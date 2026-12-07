@@ -10,6 +10,9 @@ type Props = {
   onSeek: (seconds: number) => void;
   langName: (code: string) => string;
   langOptions: { code: string; name: string }[];
+  /** Languages spoken in the video; transcription picks only among these. Empty = any. */
+  spokenLangs: string[];
+  onSpokenChange: (langs: string[]) => void;
   /** The video player, shown top-left of the stage. */
   player: React.ReactNode;
   /** Reports what is ticked for dubbing (null until there is a transcript). */
@@ -31,8 +34,56 @@ const clock = (s: number) => {
   return `${m}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 };
 
+/** "+ Add language" button that opens a searchable list. */
+function AddLanguage({ options, disabled, onPick }: {
+  options: { code: string; name: string }[];
+  disabled?: boolean;
+  onPick: (code: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState('');
+  const box = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('pointerdown', away);
+    document.addEventListener('keydown', esc);
+    return () => { document.removeEventListener('pointerdown', away); document.removeEventListener('keydown', esc); };
+  }, [open]);
+
+  const needle = q.trim().toLowerCase();
+  const shown = options.filter((l) => !needle || l.name.toLowerCase().includes(needle) || l.code.startsWith(needle));
+  const pick = (code: string) => { onPick(code); setQ(''); setOpen(false); };
+
+  return (
+    <div className="addlang" ref={box}>
+      <button type="button" className="addlang-btn" disabled={disabled} aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}>
+        <span aria-hidden>+</span> Add language
+      </button>
+      {open && (
+        <div className="addlang-pop" role="listbox">
+          <input autoFocus className="langsearch" placeholder="Search languages" value={q}
+            onChange={(e) => setQ(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter' && shown[0]) pick(shown[0].code); }} />
+          <div className="addlang-list">
+            {shown.length === 0 && <span className="readout" style={{ padding: 8 }}>No match</span>}
+            {shown.map((l) => (
+              <button key={l.code} type="button" role="option" aria-selected={false} onClick={() => pick(l.code)}>
+                <span>{l.name}</span><em>{l.code}</em>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function LanguageTimeline({
-  projectId, currentTime, videoDuration, onSeek, langName, langOptions, player, onSelection,
+  projectId, currentTime, videoDuration, onSeek, langName, langOptions, spokenLangs, onSpokenChange, player, onSelection,
 }: Props) {
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -319,6 +370,25 @@ export default function LanguageTimeline({
               )}
               {transcribeButton}
             </span>
+          </div>
+
+          <div className="spoken">
+            <span className="readout">Spoken in this video:</span>
+            {spokenLangs.length === 0 && <span className="readout">any language (auto)</span>}
+            {spokenLangs.map((c) => (
+              <button key={c} type="button" className="lang-chip" aria-pressed="true" disabled={running}
+                title="Remove" onClick={() => onSpokenChange(spokenLangs.filter((x) => x !== c))}>
+                {langName(c)} ×
+              </button>
+            ))}
+            <AddLanguage
+              options={langOptions.filter((l) => !spokenLangs.includes(l.code))}
+              disabled={running}
+              onPick={(c) => onSpokenChange([...spokenLangs, c])}
+            />
+            {spokenLangs.length === 1 && (
+              <span className="readout">Only one: every part will be labelled {langName(spokenLangs[0])}.</span>
+            )}
           </div>
 
           {error && <p className="readout bad">{error}</p>}
