@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "dev:server": "venv\\Scripts\\python -m uvicorn server.main:app --reload --reload-dir server --port 3001 --loop server.loop:proactor_loop",
+    "dev:server": "node scripts/dev-server.js",
     "dev:client": "vite --config client/vite.config.ts",
     "dev": "concurrently \"npm run dev:server\" \"npm run dev:client\""
   },

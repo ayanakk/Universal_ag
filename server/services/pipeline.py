@@ -14,6 +14,7 @@ import os
 import traceback
 from typing import Optional
 
+from server import db, paths
 from server.models import (
     AUTO_DETECT,
     Job,
@@ -99,7 +100,31 @@ async def _fetch_credits_remaining() -> Optional[int]:
 
 
 def get_job(job_id: str) -> Optional[Job]:
-    return _jobs.get(job_id)
+    """Return the live job, falling back to the copy saved in the database."""
+    job = _jobs.get(job_id)
+    if job:
+        return job
+    raw = db.load_job_json(job_id)
+    if not raw:
+        return None
+    job = Job.model_validate_json(raw)
+    _jobs[job_id] = job
+    return job
+
+
+def job_work_dir(job: Job) -> str:
+    """Where a job's files live: inside its project, or the legacy output dir."""
+    if job.app_project_id:
+        return paths.project_output_dir(job.app_project_id, job.id)
+    return os.path.join(paths.OUTPUT_DIR, job.id)
+
+
+def persist_job(job: Job) -> None:
+    """Snapshot the job to the database. Never lets a DB error kill the pipeline."""
+    try:
+        db.save_job(job.id, job.app_project_id, job.status.value, job.model_dump_json())
+    except Exception as exc:  # e.g. the project was deleted mid-run
+        print(f"[{job.id}] Could not persist job: {exc!r}")
 
 
 def create_job(
@@ -113,6 +138,7 @@ def create_job(
     source_url: Optional[str] = None,
     subtitles: Optional[bool] = None,
     output_type: Optional[OutputType] = None,
+    app_project_id: Optional[str] = None,
 ) -> Job:
     # Preserve the caller's order but drop duplicates — dubbing the same
     # language twice would silently double the credit spend.
@@ -130,14 +156,17 @@ def create_job(
         subtitles=True if subtitles is None else subtitles,
         output_type=output_type if output_type is not None else OutputType.VIDEO,
         outputs=[LanguageOutput(lang=l) for l in langs],
+        app_project_id=app_project_id,
     )
     _jobs[job_id] = job
+    persist_job(job)
     return job
 
 
 def _update(job: Job, **kwargs) -> None:
     for k, v in kwargs.items():
         setattr(job, k, v)
+    persist_job(job)
 
 
 def _is_cancelled(job: Job) -> bool:
@@ -340,7 +369,7 @@ async def run_pipeline(job_id: str) -> None:
     if not job:
         raise RuntimeError(f"Job {job_id} not found")
 
-    work_dir = os.path.join(os.getcwd(), "output", job_id)
+    work_dir = job_work_dir(job)
     os.makedirs(work_dir, exist_ok=True)
 
     try:

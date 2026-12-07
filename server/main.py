@@ -23,9 +23,14 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
+from server import db
+from server.project_routes import router as project_router
 from server.routes import router
 
 app = FastAPI(title="Video Translator API")
+
+db.init_db()
+db.fail_interrupted_jobs()
 
 # CORS — allow the Vite dev server
 app.add_middleware(
@@ -37,6 +42,7 @@ app.add_middleware(
 
 # Mount API routes
 app.include_router(router)
+app.include_router(project_router)
 
 # Serve the built frontend in production
 client_dist = os.path.join(os.path.dirname(__file__), "..", "client", "dist")

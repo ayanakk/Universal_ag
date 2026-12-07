@@ -123,7 +123,8 @@ class Job(BaseModel):
     subtitles: bool = True
     # Whether to produce a full dubbed video or just the translated audio track.
     output_type: OutputType = OutputType.VIDEO
-    project_id: Optional[str] = None
+    project_id: Optional[str] = None  # the ElevenLabs dubbing project
+    app_project_id: Optional[str] = None  # our own Project this job belongs to
     merge_source_path: Optional[str] = None
     outputs: list[LanguageOutput] = []
     source_srt_path: Optional[str] = None
@@ -211,5 +212,47 @@ class ConvertResponse(BaseModel):
     status: str
     message: str = "Conversion started"
 
+
+class ProjectCreate(BaseModel):
+    name: str
+    description: str = ""
+    source_lang: str = "ml"
+    target_langs: list[str] = ["en"]
+    subtitles: bool = True
+    output_type: OutputType = OutputType.VIDEO
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
+
+
+class ProjectUpdate(BaseModel):
+    """Partial update; only fields present in the request body are applied."""
+
+    name: Optional[str] = None
+    description: Optional[str] = None
+    source_lang: Optional[str] = None
+    target_langs: Optional[list[str]] = None
+    subtitles: Optional[bool] = None
+    output_type: Optional[OutputType] = None
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
+
+
+class ProjectResponse(BaseModel):
+    id: str
+    name: str
+    description: str
+    source_lang: str
+    target_langs: list[str]
+    subtitles: bool
+    output_type: str
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
+    source_url: Optional[str] = None
+    video_filename: Optional[str] = None
+    video_size: Optional[int] = None
+    has_video: bool = False
+    last_job_id: Optional[str] = None
+    created_at: str
+    updated_at: str
 
 

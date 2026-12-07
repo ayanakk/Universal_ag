@@ -201,3 +201,31 @@ Per-job outputs land in `output/<job_id>/`:
 - **`ffmpeg` command not found**: Ensure ffmpeg is installed and added to system `PATH`.
 - **`401 missing permission dubbing_read`**: Ensure your ElevenLabs API key has **Dubbing** permissions enabled in key settings.
 - **Port 3001 in use**: Stop any background process using port 3001 (`lsof -nP -iTCP:3001 -sTCP:LISTEN` on macOS/Linux).
+
+## Projects
+
+The app is project-oriented. A project has a name, description, default
+settings (source/target languages, subtitles, output type, optional time range)
+and **one video**. Everything is saved and survives restarts.
+
+- Metadata and job state: SQLite at `data/app.db`.
+- Video: `projects/<project_id>/source.<ext>`.
+- Dubbing results: `projects/<project_id>/output/<job_id>/<lang>/…`.
+- `data/` and `projects/` are gitignored; back them up to keep your work.
+- Jobs still running when the server stops are marked failed on next start.
+
+| Route | Purpose |
+| --- | --- |
+| `POST /api/projects` | Create a project. |
+| `GET /api/projects`, `GET /api/projects/{id}` | List / read. |
+| `PATCH /api/projects/{id}` | Edit details and settings. |
+| `DELETE /api/projects/{id}` | Delete the project, its video and outputs. |
+| `POST /api/projects/{id}/video` | Attach (or replace) the video. |
+| `GET /api/projects/{id}/video` | Stream the saved video. |
+| `POST /api/projects/{id}/convert` | Dub the saved video with the project's settings. |
+
+Job routes (`/api/status`, `/api/download`, `/api/subtitles`, `/api/transcript`,
+`/api/download-all`) are unchanged. The old `/api/convert` and
+`/api/convert-url` still work and create a project automatically.
+
+Run the tests with `venv/bin/python -m pytest tests`.

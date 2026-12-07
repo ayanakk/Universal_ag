@@ -15,6 +15,7 @@ from fastapi import APIRouter, BackgroundTasks, File, Form, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from typing import Optional
 
+from server import db, paths
 from server.models import (
     AUTO_DETECT,
     ConvertResponse,
@@ -25,11 +26,17 @@ from server.models import (
     OutputType,
 )
 from server.services.dubbing import write_srt, write_vtt
-from server.services.pipeline import approve_job, cancel_job_approval, create_job, get_job, run_pipeline
+from server.services.pipeline import (
+    approve_job,
+    cancel_job_approval,
+    create_job,
+    get_job,
+    job_work_dir,
+    persist_job,
+    run_pipeline,
+)
 
 router = APIRouter(prefix="/api")
-
-UPLOAD_DIR = os.path.join(os.getcwd(), "uploads")
 
 # A batch beyond this is almost always a mis-click, and every language is
 # billed separately.
@@ -121,13 +128,25 @@ async def convert_upload(
             content={"error": "endTime must be greater than startTime"},
         )
 
-    # Save uploaded file to disk
-    os.makedirs(UPLOAD_DIR, exist_ok=True)
-    file_id = str(uuid.uuid4())
-    dest_path = os.path.join(UPLOAD_DIR, f"{file_id}{ext}")
+    # Every job belongs to a project; this legacy route makes one on the fly.
+    project = db.create_project(
+        os.path.splitext(video.filename or "Untitled")[0] or "Untitled",
+        source_lang=sourceLang,
+        target_langs=langs,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    os.makedirs(paths.project_dir(project["id"]), exist_ok=True)
+    dest_path = os.path.join(paths.project_dir(project["id"]), f"source{ext}")
 
     with open(dest_path, "wb") as f:
         shutil.copyfileobj(video.file, f)
+    db.update_project(
+        project["id"],
+        video_filename=video.filename,
+        video_path=dest_path,
+        video_size=os.path.getsize(dest_path),
+    )
 
     # Create job and start pipeline in the background
     job_id = str(uuid.uuid4())
@@ -140,7 +159,9 @@ async def convert_upload(
         end_time=end_time,
         subtitles=_parse_bool(subtitles),
         output_type=OutputType(outputType) if outputType in ("audio", "video") else None,
+        app_project_id=project["id"],
     )
+    db.update_project(project["id"], last_job_id=job_id)
 
     background_tasks.add_task(run_pipeline, job_id)
 
@@ -183,6 +204,14 @@ async def convert_url(
             content={"error": "endTime must be greater than startTime"},
         )
 
+    project = db.create_project(
+        body.url.strip()[:80],
+        source_lang=body.source_lang,
+        target_langs=langs,
+        start_time=body.start_time,
+        end_time=body.end_time,
+        source_url=body.url.strip(),
+    )
     job_id = str(uuid.uuid4())
     job = create_job(
         job_id,
@@ -194,7 +223,9 @@ async def convert_url(
         source_url=body.url.strip(),
         subtitles=body.subtitles,
         output_type=body.output_type,
+        app_project_id=project["id"],
     )
+    db.update_project(project["id"], last_job_id=job_id)
 
     background_tasks.add_task(run_pipeline, job_id)
 
@@ -332,7 +363,7 @@ async def download_subtitles(
 
     # Render on demand rather than trusting a file that the best-effort
     # transcript step may never have written.
-    work_dir = os.path.join(os.getcwd(), "output", job_id)
+    work_dir = job_work_dir(job)
     os.makedirs(work_dir, exist_ok=True)
     tmp_path = os.path.join(work_dir, f"_serve.{label}.{track}.{fmt}")
     writer(out.segments, tmp_path, track="source" if is_source else "target")
@@ -379,7 +410,7 @@ async def download_bundle(job_id: str, subtitles: Optional[bool] = None):
             status_code=400, content={"error": "No completed dubs to bundle"}
         )
 
-    work_dir = os.path.join(os.getcwd(), "output", job_id)
+    work_dir = job_work_dir(job)
     os.makedirs(work_dir, exist_ok=True)
     # The subtitle choice is part of the zip's identity — a cached bundle built
     # the other way round must not be served back.
@@ -477,6 +508,7 @@ async def cancel_job(job_id: str):
 
     job.status = JobStatus.CANCELLED
     job.error = "Workflow cancelled by user"
+    persist_job(job)
     return {"message": "Job cancelled"}
 
 
@@ -524,9 +556,12 @@ async def cleanup_old_jobs():
     cleaned = 0
     one_hour_ago = time.time() - 3600
 
-    output_dir = os.path.join(os.getcwd(), "output")
+    output_dir = paths.OUTPUT_DIR
 
     for job_id, job in list(_jobs.items()):
+        # Project jobs are durable: their files belong to the project.
+        if job.app_project_id:
+            continue
         if job.status.value not in ("completed", "failed", "cancelled"):
             continue
         if job.created_at.timestamp() > one_hour_ago:
