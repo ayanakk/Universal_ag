@@ -56,6 +56,19 @@ export default function LanguageTimeline({
     return () => clearInterval(t);
   }, [analysis?.status, load]);
 
+  // Count the estimate down between polls so it doesn't jump every two seconds.
+  const progress = analysis?.status === 'running' ? analysis.progress : undefined;
+  const [now, setNow] = useState(Date.now());
+  const stamp = useRef(Date.now());
+  useEffect(() => { stamp.current = Date.now(); setNow(Date.now()); }, [progress?.done, progress?.eta_s]);
+  useEffect(() => {
+    if (!progress) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [!!progress]);
+  const left =
+    progress?.eta_s != null ? Math.max(0, progress.eta_s - Math.round((now - stamp.current) / 1000)) : null;
+
   const start = async () => {
     setError(null);
     setAnalysis({ status: 'running' });
@@ -311,10 +324,23 @@ export default function LanguageTimeline({
           {error && <p className="readout bad">{error}</p>}
           {analysis?.status === 'failed' && <p className="readout bad">{analysis.error}</p>}
           {running && (
-            <p className="readout">
-              Transcribing on this computer — free, but a long video can take a few minutes.
-              The first run also downloads the speech model.
-            </p>
+            <div className="transcribe-progress">
+              {progress && progress.total > 0 && (
+                <>
+                  <div className="bar"><div style={{ width: `${(progress.done / progress.total) * 100}%` }} /></div>
+                  <span className="readout">
+                    {Math.round((progress.done / progress.total) * 100)}% ·{' '}
+                    {left === null ? 'estimating time left…'
+                      : left < 5 ? 'almost done'
+                      : `about ${left >= 60 ? `${Math.ceil(left / 60)} min` : `${left} sec`} left`}
+                  </span>
+                </>
+              )}
+              <p className="readout">
+                Transcribing on this computer — free, but a long video can take a few minutes.
+                The first run also downloads the speech model.
+              </p>
+            </div>
           )}
           {(!analysis || analysis.status === 'none') && !error && (
             <p className="readout">

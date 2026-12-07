@@ -146,7 +146,7 @@ def test_transcribe_runs_in_background_with_mocked_whisper(client, tiny_video, m
     async def fake_duration(path): return 30.0
     async def fake_extract(video, out):
         open(out, "wb").write(b"wav"); return out
-    async def fake_whisper(wav, allowed=None, should_stop=None):
+    async def fake_whisper(wav, allowed=None, should_stop=None, on_progress=None):
         return [TranscriptSegment(id="x1", start_s=0, end_s=2, source_text="بسم الله", lang="ar"),
                 TranscriptSegment(id="x2", start_s=3, end_s=5, source_text="കാരുണ്യവാനായ", lang="ml")]
     monkeypatch.setattr(pr, "get_video_duration", fake_duration)

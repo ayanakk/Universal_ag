@@ -494,7 +494,18 @@ async def _run_transcribe(project_id: str, run_id: str) -> None:
         await extract_audio_wav(project["video_path"], wav)
         if not current():
             return
-        segments = await whisper_stt.transcribe(wav, should_stop=lambda: not current())
+        def progress(done: float, total: float, eta: Optional[float]) -> None:
+            if not current():
+                return
+            latest = db.get_project(project_id)
+            a = (latest or {}).get("analysis") or {}
+            if a.get("status") == "running":  # not cancelled or replaced meanwhile
+                a["progress"] = {"done": round(done, 1), "total": round(total, 1),
+                                 "eta_s": None if eta is None else round(eta)}
+                db.update_project(project_id, analysis=a)
+
+        segments = await whisper_stt.transcribe(
+            wav, should_stop=lambda: not current(), on_progress=progress)
         analysis = _build_analysis(segments, duration, "whisper")
     except whisper_stt.TranscribeCancelled:
         return

@@ -251,7 +251,7 @@ def test_a_cancelled_run_cannot_overwrite_later_state(app, tiny_video, monkeypat
     _upload(c, pid, tiny_video)
     started = []
 
-    async def fake_whisper(wav, allowed=None, should_stop=None):
+    async def fake_whisper(wav, allowed=None, should_stop=None, on_progress=None):
         started.append(should_stop() if should_stop else None)
         return [TranscriptSegment(id="x", start_s=0, end_s=1, source_text="بسم الله", lang="ar")]
     monkeypatch.setattr(pr.whisper_stt, "transcribe", fake_whisper)
@@ -370,3 +370,54 @@ def test_download_stops_when_asked(tmp_path):
     finally:
         srv.shutdown()
     assert time.time() - t0 < 10
+
+
+def test_whisper_reports_progress_and_remaining_time(tmp_path, monkeypatch):
+    import wave
+    import numpy as np
+    import faster_whisper.vad as vad
+    from server.services import whisper_stt as w
+
+    wav = tmp_path / "a.wav"
+    with wave.open(str(wav), "wb") as f:
+        f.setnchannels(1); f.setsampwidth(2); f.setframerate(16000)
+        f.writeframes(np.zeros(16000 * 60, dtype="int16").tobytes())
+
+    class Part:
+        start, end, text = 0.0, 1.0, "x"
+
+    class Fake:
+        def detect_language(self, chunk): return "en", 0.9, [("en", 0.9)]
+        def transcribe(self, chunk, language=None, **kw): return [Part()], None
+
+    monkeypatch.setattr(w, "_load_model", lambda: Fake())
+    monkeypatch.setattr(vad, "get_speech_timestamps", lambda a, o=None: [
+        {"start": 16000 * s, "end": 16000 * (s + 2)} for s in (1, 10, 20, 30)])
+    got = []
+    w._transcribe_blocking(str(wav), None, on_progress=lambda d, t, e: got.append((d, t, e)))
+    assert got[0] == (0.0, 8.0, None)  # total counts speech seconds
+    assert [g[0] for g in got] == [0.0, 2.0, 4.0, 6.0, 8.0]
+    assert got[1][2] is not None and got[-1][2] == 0  # nothing left at the end
+
+
+def test_progress_is_saved_while_running(app, tiny_video, monkeypatch):
+    c, pr, db, tmp = app
+    pid = _new(c)
+    assert _upload(c, pid, tiny_video).status_code == 200
+
+    async def fake_duration(path): return 10.0
+    async def fake_extract(video, out):
+        open(out, "wb").write(b"wav"); return out
+    seen = {}
+
+    async def fake_whisper(wav, allowed=None, should_stop=None, on_progress=None):
+        on_progress(5.0, 20.0, 15.4)
+        a = db.get_project(pid)["analysis"]
+        seen.update(a["progress"], status=a["status"], prev="previous" in a)
+        return [TranscriptSegment(id="x", start_s=0, end_s=2, source_text="hi", lang="en")]
+    monkeypatch.setattr(pr, "get_video_duration", fake_duration)
+    monkeypatch.setattr(pr, "extract_audio_wav", fake_extract)
+    monkeypatch.setattr(pr.whisper_stt, "transcribe", fake_whisper)
+    assert c.post(f"/api/projects/{pid}/transcribe").status_code == 200
+    assert seen == {"done": 5.0, "total": 20.0, "eta_s": 15, "status": "running", "prev": True}
+    assert "progress" not in c.get(f"/api/projects/{pid}/analysis").json()  # finished result is clean

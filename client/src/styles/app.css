@@ -1511,3 +1511,7 @@ button:disabled {
 .trimbar-handle:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .trimbar[data-disabled='yes'] { opacity: 0.6; }
 .trimbar-now { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.transcribe-progress { display: flex; flex-direction: column; gap: 6px; }
+.transcribe-progress .bar { height: 6px; background: var(--paper); border: 1px solid var(--rule); border-radius: 3px; overflow: hidden; }
+.transcribe-progress .bar > div { height: 100%; background: var(--signal); transition: width 0.6s; }

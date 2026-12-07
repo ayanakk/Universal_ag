@@ -54,7 +54,7 @@ export type VideoRange = { start?: number; end?: number };
 
 export type Analysis =
   | { status: 'none' }
-  | { status: 'running'; error?: null }
+  | { status: 'running'; error?: null; progress?: { done: number; total: number; eta_s: number | null } }
   | { status: 'failed'; error: string }
   | {
       status: 'done';

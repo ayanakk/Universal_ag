@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 import uuid
 from typing import Callable, Optional
 
@@ -89,6 +90,7 @@ def _transcribe_blocking(
     wav_path: str,
     allowed_langs: Optional[list[str]],
     should_stop: Optional[Callable[[], bool]] = None,
+    on_progress: Optional[Callable[[float, float, Optional[float]], None]] = None,
 ) -> list[TranscriptSegment]:
     from faster_whisper.vad import VadOptions, get_speech_timestamps
 
@@ -99,7 +101,13 @@ def _transcribe_blocking(
     speech = [(s["start"] / SAMPLE_RATE, s["end"] / SAMPLE_RATE) for s in spans]
 
     segments: list[TranscriptSegment] = []
-    for c_start, c_end in plan_chunks(speech):
+    chunks = plan_chunks(speech)
+    total = sum(e - s for s, e in chunks)
+    done = 0.0
+    t0 = time.monotonic()
+    if on_progress:
+        on_progress(0.0, total, None)
+    for c_start, c_end in chunks:
         if should_stop and should_stop():
             raise TranscribeCancelled()
         chunk = audio[int(c_start * SAMPLE_RATE) : int(c_end * SAMPLE_RATE)]
@@ -127,6 +135,11 @@ def _transcribe_blocking(
                     lang=lang,
                 )
             )
+        done += c_end - c_start
+        if on_progress:
+            # Speech seconds, not video seconds: silence costs almost nothing.
+            elapsed = time.monotonic() - t0
+            on_progress(done, total, elapsed * (total - done) / done if done else None)
     return segments
 
 
@@ -134,10 +147,11 @@ async def transcribe(
     wav_path: str,
     allowed_langs: Optional[list[str]] = None,
     should_stop: Optional[Callable[[], bool]] = None,
+    on_progress: Optional[Callable[[float, float, Optional[float]], None]] = None,
 ) -> list[TranscriptSegment]:
     """Transcribe a 16 kHz mono WAV into time-stamped, language-tagged segments.
 
     ``should_stop`` is polled between chunks (a chunk already being decoded
     finishes first); when it returns True, TranscribeCancelled is raised.
     """
-    return await asyncio.to_thread(_transcribe_blocking, wav_path, allowed_langs, should_stop)
+    return await asyncio.to_thread(_transcribe_blocking, wav_path, allowed_langs, should_stop, on_progress)
