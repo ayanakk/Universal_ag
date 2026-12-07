@@ -251,7 +251,7 @@ def test_a_cancelled_run_cannot_overwrite_later_state(app, tiny_video, monkeypat
     _upload(c, pid, tiny_video)
     started = []
 
-    async def fake_whisper(wav, allowed_langs=None, should_stop=None, on_progress=None):
+    async def fake_whisper(wav, allowed_langs=None, should_stop=None, on_progress=None, with_text=True, model=None):
         started.append(should_stop() if should_stop else None)
         return [TranscriptSegment(id="x", start_s=0, end_s=1, source_text="بسم الله", lang="ar")]
     monkeypatch.setattr(pr.whisper_stt, "transcribe", fake_whisper)
@@ -290,7 +290,7 @@ def test_whisper_stops_between_chunks_when_asked(tmp_path, monkeypatch):
         def transcribe(self, chunk, language=None, **kw):
             seen.append(1); return [Part()], None
 
-    monkeypatch.setattr(w, "_load_model", lambda: Fake())
+    monkeypatch.setattr(w, "_load_model", lambda name=None: Fake())
     monkeypatch.setattr(vad, "get_speech_timestamps", lambda a, o=None: [
         {"start": 16000 * s, "end": 16000 * (s + 2)} for s in (1, 10, 20, 30, 40)])
     with pytest.raises(w.TranscribeCancelled):
@@ -390,7 +390,7 @@ def test_whisper_reports_progress_and_remaining_time(tmp_path, monkeypatch):
         def detect_language(self, chunk): return "en", 0.9, [("en", 0.9)]
         def transcribe(self, chunk, language=None, **kw): return [Part()], None
 
-    monkeypatch.setattr(w, "_load_model", lambda: Fake())
+    monkeypatch.setattr(w, "_load_model", lambda name=None: Fake())
     monkeypatch.setattr(vad, "get_speech_timestamps", lambda a, o=None: [
         {"start": 16000 * s, "end": 16000 * (s + 2)} for s in (1, 10, 20, 30)])
     got = []
@@ -410,7 +410,7 @@ def test_progress_is_saved_while_running(app, tiny_video, monkeypatch):
         open(out, "wb").write(b"wav"); return out
     seen = {}
 
-    async def fake_whisper(wav, allowed_langs=None, should_stop=None, on_progress=None):
+    async def fake_whisper(wav, allowed_langs=None, should_stop=None, on_progress=None, with_text=True, model=None):
         on_progress(5.0, 20.0, 15.4)
         a = db.get_project(pid)["analysis"]
         seen.update(a["progress"], status=a["status"], prev="previous" in a)

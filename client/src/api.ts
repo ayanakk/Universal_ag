@@ -55,11 +55,14 @@ export type VideoRange = { start?: number; end?: number };
 
 export type Analysis =
   | { status: 'none' }
-  | { status: 'running'; error?: null; progress?: { done: number; total: number; eta_s: number | null } }
+  | { status: 'running'; error?: null; engine?: string; progress?: { done: number; total: number; eta_s: number | null } }
   | { status: 'failed'; error: string }
   | {
       status: 'done';
       source: 'whisper' | 'import';
+      with_text?: boolean;
+      engine?: 'whisper' | 'elevenlabs';
+      model?: string | null;
       duration: number;
       segments: AnalysisSegment[];
       ranges: LangRange[];
@@ -105,8 +108,8 @@ export const api = {
   cancelTranscribe: (id: string) =>
     request<Analysis>(`/api/projects/${id}/transcribe/cancel`, { method: 'POST' }),
   getAnalysis: (id: string) => request<Analysis>(`/api/projects/${id}/analysis`),
-  transcribe: (id: string) =>
-    request<{ status: string }>(`/api/projects/${id}/transcribe`, { method: 'POST' }),
+  transcribe: (id: string, opts: { text: boolean; engine: 'whisper' | 'elevenlabs'; model?: string }) =>
+    request<{ status: string }>(`/api/projects/${id}/transcribe`, json('POST', opts)),
   editRanges: (id: string, edits: { id: string; lang?: string; selected?: boolean }[]) =>
     request<Analysis>(`/api/projects/${id}/analysis/ranges`, json('PUT', edits)),
   convert: (id: string) =>

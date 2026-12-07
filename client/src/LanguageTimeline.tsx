@@ -120,11 +120,23 @@ export default function LanguageTimeline({
   const left =
     progress?.eta_s != null ? Math.max(0, progress.eta_s - Math.round((now - stamp.current) / 1000)) : null;
 
+  // Language timeline only (no transcript text) is the faster, safer default for weak models.
+  const [withText, setWithText] = useState(() => localStorage.getItem('transcribeText') === 'yes');
+  const chooseText = (v: boolean) => { setWithText(v); localStorage.setItem('transcribeText', v ? 'yes' : 'no'); };
+
+  const [engine, setEngine] = useState<'whisper' | 'elevenlabs'>(
+    () => (localStorage.getItem('transcribeEngine') === 'elevenlabs' ? 'elevenlabs' : 'whisper'));
+  const [whisperModel, setWhisperModel] = useState(() => localStorage.getItem('whisperModel') || 'small');
+  const chooseEngine = (v: 'whisper' | 'elevenlabs') => { setEngine(v); localStorage.setItem('transcribeEngine', v); };
+  const chooseModel = (v: string) => { setWhisperModel(v); localStorage.setItem('whisperModel', v); };
+
   const start = async () => {
     setError(null);
     setAnalysis({ status: 'running' });
     try {
-      await api.transcribe(projectId);
+      await api.transcribe(projectId, {
+        text: withText, engine, ...(engine === 'whisper' ? { model: whisperModel } : {}),
+      });
     } catch (e: any) {
       setError(e.message);
       load();
@@ -391,6 +403,54 @@ export default function LanguageTimeline({
             )}
           </div>
 
+          <div className="radios" role="radiogroup" aria-label="Transcription engine">
+            {([
+              ['whisper', 'Whisper', 'free, on this computer'],
+              ['elevenlabs', 'ElevenLabs Scribe', 'uses credits, more accurate'],
+            ] as const).map(([v, name, note]) => (
+              <label key={v} className="radio" data-on={engine === v}>
+                <input type="radio" name="transcribe-engine" checked={engine === v} disabled={running}
+                  onChange={() => chooseEngine(v)} />
+                <span>{name}</span><em>{note}</em>
+              </label>
+            ))}
+          </div>
+          {engine === 'whisper' ? (
+            <label className="modelpick">
+              <span className="readout">Model size</span>
+              <select value={whisperModel} disabled={running} onChange={(e) => chooseModel(e.target.value)}>
+                <option value="tiny">tiny · about 1 GB RAM · fastest, least accurate</option>
+                <option value="base">base · about 1 GB RAM</option>
+                <option value="small">small · about 2 GB RAM</option>
+                <option value="medium">medium · about 5 GB RAM · slow, better</option>
+              </select>
+              {['small', 'medium'].includes(whisperModel) && (
+                <span className="readout">The first run downloads the model.</span>
+              )}
+            </label>
+          ) : (
+            <p className="readout">Sent to ElevenLabs and billed per hour of audio. Needs Speech-to-Text on your API key.</p>
+          )}
+
+          <div className="radios" role="radiogroup" aria-label="What to produce">
+            {([
+              [false, 'Language timeline only', 'fast, no text'],
+              [true, 'Timeline + transcript text', 'slower'],
+            ] as const).map(([v, name, note]) => (
+              <label key={name} className="radio" data-on={withText === v}>
+                <input type="radio" name="transcribe-text" checked={withText === v} disabled={running}
+                  onChange={() => chooseText(v)} />
+                <span>{name}</span><em>{note}</em>
+              </label>
+            ))}
+          </div>
+
+          {done?.engine && (
+            <p className="readout">
+              Made with {done.engine === 'elevenlabs' ? 'ElevenLabs Scribe' : `Whisper ${done.model ?? ''}`}
+            </p>
+          )}
+
           {error && <p className="readout bad">{error}</p>}
           {analysis?.status === 'failed' && <p className="readout bad">{analysis.error}</p>}
           {running && (
@@ -407,8 +467,9 @@ export default function LanguageTimeline({
                 </>
               )}
               <p className="readout">
-                Transcribing on this computer — free, but a long video can take a few minutes.
-                The first run also downloads the speech model.
+                {analysis?.status === 'running' && analysis.engine === 'elevenlabs'
+                  ? 'Waiting for ElevenLabs to transcribe the audio — usually under a few minutes.'
+                  : 'Transcribing on this computer — free, but a long video can take a few minutes. The first run also downloads the speech model.'}
               </p>
             </div>
           )}
@@ -418,7 +479,27 @@ export default function LanguageTimeline({
             </p>
           )}
 
-          {done && (
+          {done && done.with_text === false && (
+            <div ref={listRef} className="stage-lines">
+              <p className="readout">
+                Language timeline only — no text was transcribed. Choose “Timeline + transcript text” and
+                run it again to get the words.
+              </p>
+              {done.ranges.map((r) => {
+                const active = currentTime >= r.start && currentTime < r.end;
+                return (
+                  <div key={r.id} onClick={() => onSeek(r.start)} className="line" data-active={active}
+                    style={{ borderLeftColor: colorOf(r.lang) }}>
+                    <span className="readout">{clock(r.start)} – {clock(r.end)}</span>
+                    <span>{label(r.lang)}</span>
+                  </div>
+                );
+              })}
+              {done.ranges.length === 0 && <p className="readout">No speech was found in this video.</p>}
+            </div>
+          )}
+
+          {done && done.with_text !== false && (
             <div ref={listRef} className="stage-lines">
               {done.segments.map((s) => {
                 const active = s.id === activeId;

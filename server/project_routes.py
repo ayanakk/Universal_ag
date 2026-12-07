@@ -24,7 +24,7 @@ from server.models import (
     ProjectUpdate,
     TranscriptSegment,
 )
-from server.services import langdetect, whisper_stt
+from server.services import langdetect, scribe_stt, whisper_stt
 from server.services import ranges as rng
 from server.services.ffmpeg_utils import extract_audio_wav, get_video_duration, trim_video
 from server.services.ytdlp import DownloadCancelled, download_video, get_video_info
@@ -167,6 +167,15 @@ class VideoUrlBody(BaseModel):
     start: Optional[float] = None
     end: Optional[float] = None
     height: Optional[int] = None  # tallest picture to download, e.g. 720
+
+
+class TranscribeBody(BaseModel):
+    text: bool = True  # False: find the language timeline only, no transcript text
+    engine: str = "whisper"  # or "elevenlabs" (Scribe, billed per hour)
+    model: Optional[str] = None  # Whisper size; ignored for elevenlabs
+
+
+WHISPER_SIZES = ("tiny", "base", "small", "medium")
 
 
 class VideoUrlInfoBody(BaseModel):
@@ -481,7 +490,10 @@ def _build_analysis(
 _runs: dict[str, str] = {}
 
 
-async def _run_transcribe(project_id: str, run_id: str) -> None:
+async def _run_transcribe(
+    project_id: str, run_id: str, with_text: bool = True,
+    engine: str = "whisper", model: Optional[str] = None,
+) -> None:
     """Background task: audio -> Whisper -> labelled segments -> saved ranges."""
 
     def current() -> bool:
@@ -507,10 +519,15 @@ async def _run_transcribe(project_id: str, run_id: str) -> None:
                                  "eta_s": None if eta is None else round(eta)}
                 db.update_project(project_id, analysis=a)
 
-        segments = await whisper_stt.transcribe(
+        engine_mod = scribe_stt if engine == "elevenlabs" else whisper_stt
+        segments = await engine_mod.transcribe(
             wav, allowed_langs=project.get("spoken_langs") or None,
-            should_stop=lambda: not current(), on_progress=progress)
+            should_stop=lambda: not current(), on_progress=progress, with_text=with_text,
+            model=model)
         analysis = _build_analysis(segments, duration, "whisper")
+        analysis["with_text"] = with_text
+        analysis["engine"] = engine
+        analysis["model"] = None if engine == "elevenlabs" else (model or os.getenv("WHISPER_MODEL", whisper_stt.DEFAULT_MODEL))
     except whisper_stt.TranscribeCancelled:
         return
     except Exception as exc:
@@ -526,11 +543,21 @@ async def _run_transcribe(project_id: str, run_id: str) -> None:
 
 
 @router.post("/{project_id}/transcribe")
-async def transcribe_project(project_id: str, background_tasks: BackgroundTasks):
-    """Transcribe the saved video locally (no ElevenLabs credits)."""
+async def transcribe_project(
+    project_id: str,
+    background_tasks: BackgroundTasks,
+    body: Optional[TranscribeBody] = Body(default=None),
+):
+    """Transcribe the saved video: locally with Whisper, or with ElevenLabs Scribe."""
     project = db.get_project(project_id)
     if not project:
         return _error(404, "Project not found")
+    engine = body.engine if body else "whisper"
+    model = body.model if body else None
+    if engine not in ("whisper", "elevenlabs"):
+        return _error(400, "Engine must be whisper or elevenlabs")
+    if engine == "whisper" and model is not None and model not in WHISPER_SIZES:
+        return _error(400, f"Whisper model must be one of: {', '.join(WHISPER_SIZES)}")
     if not (project["video_path"] and os.path.isfile(project["video_path"])):
         return _error(400, "Add a video to this project first")
     current = project["analysis"] or {}
@@ -543,9 +570,11 @@ async def transcribe_project(project_id: str, background_tasks: BackgroundTasks)
     previous = current if current.get("status") == "done" else None
     db.update_project(
         project_id,
-        analysis={"status": "running", "error": None, "updated_at": _now(), "previous": previous},
+        analysis={"status": "running", "error": None, "updated_at": _now(), "previous": previous,
+                  "engine": engine},
     )
-    background_tasks.add_task(_run_transcribe, project_id, run_id)
+    background_tasks.add_task(
+        _run_transcribe, project_id, run_id, body.text if body else True, engine, model)
     return {"status": "running"}
 
 

@@ -1527,3 +1527,12 @@ button:disabled {
 .addlang-list button { display: flex; justify-content: space-between; align-items: baseline; padding: 7px 8px; background: none; border: none; text-align: left; font-size: 13px; color: var(--ink); cursor: pointer; }
 .addlang-list button:hover, .addlang-list button:focus-visible { background: var(--signal-wash); outline: none; }
 .addlang-list em { font-style: normal; font-family: var(--mono); font-size: 10.5px; color: var(--ink-mute); }
+
+.radios { display: flex; gap: 8px; flex-wrap: wrap; }
+.radio { display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px; border: 1px solid var(--rule); cursor: pointer; font-size: 12.5px; transition: border-color 0.15s, background 0.15s; }
+.radio input { accent-color: var(--signal); margin: 0; }
+.radio em { font-style: normal; font-family: var(--mono); font-size: 10.5px; color: var(--ink-mute); }
+.radio[data-on='true'] { border-color: var(--signal); background: var(--signal-wash); }
+
+.modelpick { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.modelpick select { padding: 6px 8px; background: var(--panel); border: 1px solid var(--rule); color: var(--ink); font-size: 12.5px; }

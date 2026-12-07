@@ -241,6 +241,14 @@ be changed per range. The result is saved with the project.
 - `pip install -r requirements.txt` (adds `faster-whisper`). The first run
   downloads the model; set `WHISPER_MODEL` (`tiny`, `base`, `small` (default),
   `medium`). `small` needs about 2 GB RAM on CPU.
+- **Engine** (above the transcript): **Whisper** runs here for free; pick a size
+  `tiny` / `base` / `small` / `medium` (about 1 / 1 / 2 / 5 GB RAM; bigger is slower and
+  better, and a size downloads the first time it is used). **ElevenLabs Scribe** sends the
+  audio to ElevenLabs (`/v1/speech-to-text`, billed per hour of audio; the API key needs
+  Speech-to-Text permission; model via `ELEVENLABS_STT_MODEL`, default `scribe_v1`). Scribe
+  writes each language in its own script, so its segments are labelled from the script of
+  their words and split where it changes (Arabic quotes inside Malayalam become their own
+  ranges). Your choice is remembered in the browser and recorded with the transcript.
 - **Spoken in this video** (above the transcript): add the languages you expect
   (e.g. Malayalam + Arabic). Whisper then chooses only among those for each chunk,
   which stops it guessing Hindi or Sinhala. Leave it empty for any language.
