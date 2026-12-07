@@ -108,7 +108,7 @@ export const api = {
   cancelTranscribe: (id: string) =>
     request<Analysis>(`/api/projects/${id}/transcribe/cancel`, { method: 'POST' }),
   getAnalysis: (id: string) => request<Analysis>(`/api/projects/${id}/analysis`),
-  transcribe: (id: string, opts: { text: boolean; engine: 'whisper' | 'elevenlabs'; model?: string }) =>
+  transcribe: (id: string, opts: { text: boolean; engine: 'whisper' | 'elevenlabs'; model?: string; min_run?: number }) =>
     request<{ status: string }>(`/api/projects/${id}/transcribe`, json('POST', opts)),
   editRanges: (id: string, edits: { id: string; lang?: string; selected?: boolean }[]) =>
     request<Analysis>(`/api/projects/${id}/analysis/ranges`, json('PUT', edits)),

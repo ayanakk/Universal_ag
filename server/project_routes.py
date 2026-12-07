@@ -173,6 +173,9 @@ class TranscribeBody(BaseModel):
     text: bool = True  # False: find the language timeline only, no transcript text
     engine: str = "whisper"  # or "elevenlabs" (Scribe, billed per hour)
     model: Optional[str] = None  # Whisper size; ignored for elevenlabs
+    # A language change shorter than this many seconds, between two stretches of
+    # the same other language, is relabelled to that language. 0 turns it off.
+    min_run: float = 5.0
 
 
 WHISPER_SIZES = ("tiny", "base", "small", "medium")
@@ -492,7 +495,7 @@ _runs: dict[str, str] = {}
 
 async def _run_transcribe(
     project_id: str, run_id: str, with_text: bool = True,
-    engine: str = "whisper", model: Optional[str] = None,
+    engine: str = "whisper", model: Optional[str] = None, min_run: float = 0.0,
 ) -> None:
     """Background task: audio -> Whisper -> labelled segments -> saved ranges."""
 
@@ -524,7 +527,10 @@ async def _run_transcribe(
             wav, allowed_langs=project.get("spoken_langs") or None,
             should_stop=lambda: not current(), on_progress=progress, with_text=with_text,
             model=model)
+        langdetect.label_segments(segments)
+        langdetect.absorb_short_runs(segments, min_run)
         analysis = _build_analysis(segments, duration, "whisper")
+        analysis["min_run"] = min_run
         analysis["with_text"] = with_text
         analysis["engine"] = engine
         analysis["model"] = None if engine == "elevenlabs" else (model or os.getenv("WHISPER_MODEL", whisper_stt.DEFAULT_MODEL))
@@ -556,6 +562,8 @@ async def transcribe_project(
     model = body.model if body else None
     if engine not in ("whisper", "elevenlabs"):
         return _error(400, "Engine must be whisper or elevenlabs")
+    if body and not 0 <= body.min_run <= 60:
+        return _error(400, "min_run must be between 0 and 60 seconds")
     if engine == "whisper" and model is not None and model not in WHISPER_SIZES:
         return _error(400, f"Whisper model must be one of: {', '.join(WHISPER_SIZES)}")
     if not (project["video_path"] and os.path.isfile(project["video_path"])):
@@ -574,7 +582,8 @@ async def transcribe_project(
                   "engine": engine},
     )
     background_tasks.add_task(
-        _run_transcribe, project_id, run_id, body.text if body else True, engine, model)
+        _run_transcribe, project_id, run_id, body.text if body else True, engine, model,
+        body.min_run if body else 5.0)
     return {"status": "running"}
 
 

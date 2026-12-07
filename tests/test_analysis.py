@@ -349,9 +349,12 @@ def test_language_only_mode_makes_a_timeline_without_text(tmp_path, monkeypatch)
 
     class Fake:
         def detect_language(self, chunk):
-            n = len(decoded)
-            decoded.append(1)
-            lang = "ar" if n < 2 else "ml"
+            if len(chunk) > 16000 * 7:  # the wider context clip: same answer as the window it surrounds
+                lang = self.last
+            else:
+                n = len(decoded)
+                decoded.append(1)
+                lang = self.last = "ar" if n < 2 else "ml"
             return lang, 0.9, [(lang, 0.9), ("hi", 0.05)]
         def transcribe(self, *a, **k):
             raise AssertionError("must not decode in language-only mode")
@@ -492,3 +495,90 @@ def test_whisper_model_size_reaches_the_loader(tmp_path, monkeypatch):
     monkeypatch.setattr(vad, "get_speech_timestamps", lambda a, o=None: [{"start": 0, "end": 32000}])
     w._transcribe_blocking(str(wav), None, with_text=False, model_name="medium")
     assert names == ["medium"]
+
+
+def test_unsure_short_windows_use_the_surrounding_audio():
+    from server.services.whisper_stt import pick_scores
+    allowed = ["ml", "en", "ar"]
+    junk = {"ur": 0.16, "pa": 0.16, "en": 0.09, "ar": 0.1, "ml": 0.05}   # 2 s of Malayalam, nothing clear
+    context = {"ml": 0.95, "kn": 0.01}
+    assert pick_scores(junk, context, allowed) is context
+    clear = {"ar": 0.92, "ml": 0.02}                                      # a real Arabic phrase keeps its label
+    assert pick_scores(clear, context, allowed) is clear
+    assert pick_scores({"ar": 0.2, "ml": 0.01}, context, allowed) is context  # clear-cut but too weak overall
+
+
+def test_short_unsure_window_is_labelled_from_context(tmp_path, monkeypatch):
+    import wave
+    import numpy as np
+    import faster_whisper.vad as vad
+    from server.services import whisper_stt as w
+
+    wav = tmp_path / "a.wav"
+    with wave.open(str(wav), "wb") as f:
+        f.setnchannels(1); f.setsampwidth(2); f.setframerate(16000)
+        f.writeframes(np.zeros(16000 * 20, dtype="int16").tobytes())
+
+    class Fake:
+        def detect_language(self, chunk):
+            if len(chunk) < 16000 * 3:   # the 2 s window alone: noise where Arabic edges Malayalam
+                return "ur", 0.16, [("ur", 0.16), ("ar", 0.1), ("ml", 0.05)]
+            return "ml", 0.95, [("ml", 0.95), ("ar", 0.02)]
+
+    monkeypatch.setattr(w, "_load_model", lambda name=None: Fake())
+    monkeypatch.setattr(vad, "get_speech_timestamps", lambda a, o=None: [{"start": 16000 * 8, "end": 16000 * 10}])
+    segs = w._transcribe_blocking(str(wav), ["ml", "en", "ar"], with_text=False)
+    assert [s.lang for s in segs] == ["ml"]
+
+
+def _runs(spec):
+    out, t = [], 0.0
+    for lang, secs in spec:
+        out.append(TranscriptSegment(id=f"s{len(out)}", start_s=t, end_s=t + secs, lang=lang))
+        t += secs + 0.1
+    return out
+
+
+def test_short_arabic_inside_malayalam_becomes_malayalam():
+    segs = _runs([("ml", 20), ("ar", 3), ("ml", 15), ("ar", 20), ("ml", 10)])
+    got = langdetect.absorb_short_runs(segs, 5)
+    assert [s.lang for s in got] == ["ml", "ml", "ml", "ar", "ml"]  # the 20 s Arabic block stays
+    assert [r["lang"] for r in langdetect.build_ranges(got)] == ["ml", "ar", "ml"]
+
+
+def test_short_runs_at_the_edges_or_between_different_languages_stay():
+    assert [s.lang for s in langdetect.absorb_short_runs(_runs([("ar", 2), ("ml", 20)]), 5)] == ["ar", "ml"]
+    assert [s.lang for s in langdetect.absorb_short_runs(_runs([("ml", 20), ("ar", 2)]), 5)] == ["ml", "ar"]
+    assert [s.lang for s in langdetect.absorb_short_runs(_runs([("ml", 20), ("ar", 2), ("en", 20)]), 5)] == ["ml", "ar", "en"]
+
+
+def test_absorbing_chains_and_zero_turns_it_off():
+    # two short blips in a row: one goes first, then the merged block is judged again
+    segs = _runs([("ml", 20), ("ar", 2), ("en", 2), ("ml", 20)])
+    assert langdetect.absorb_short_runs(segs, 5) and {s.lang for s in segs} == {"ml"}
+    off = _runs([("ml", 20), ("ar", 2), ("ml", 20)])
+    langdetect.absorb_short_runs(off, 0)
+    assert [s.lang for s in off] == ["ml", "ar", "ml"]
+
+
+def test_route_applies_min_run_and_validates(client, tiny_video, monkeypatch):
+    import server.project_routes as pr
+
+    async def fake_duration(path): return 60.0
+    async def fake_extract(video, out):
+        open(out, "wb").write(b"wav"); return out
+    async def fake_whisper(wav, allowed_langs=None, should_stop=None, on_progress=None, with_text=True, model=None):
+        return _runs([("ml", 20), ("ar", 3), ("ml", 20)])
+    monkeypatch.setattr(pr, "get_video_duration", fake_duration)
+    monkeypatch.setattr(pr, "extract_audio_wav", fake_extract)
+    monkeypatch.setattr(pr.whisper_stt, "transcribe", fake_whisper)
+    pid = _project_with_video(client, tiny_video)
+
+    client.post(f"/api/projects/{pid}/transcribe", json={"min_run": 5})
+    a = client.get(f"/api/projects/{pid}/analysis").json()
+    assert [r["lang"] for r in a["ranges"]] == ["ml"] and a["min_run"] == 5
+    client.post(f"/api/projects/{pid}/transcribe", json={"min_run": 0})
+    assert [r["lang"] for r in client.get(f"/api/projects/{pid}/analysis").json()["ranges"]] == ["ml", "ar", "ml"]
+    client.post(f"/api/projects/{pid}/transcribe")  # default: on
+    assert [r["lang"] for r in client.get(f"/api/projects/{pid}/analysis").json()["ranges"]] == ["ml"]
+    assert client.post(f"/api/projects/{pid}/transcribe", json={"min_run": 99}).status_code == 400

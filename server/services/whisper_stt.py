@@ -110,6 +110,26 @@ def split_windows(
     return out
 
 
+CONTEXT_S = 10.0  # audio a short window may borrow to decide its language
+TRUST_SHARE = 0.7  # a window's own guess is kept when it is this clear-cut
+
+
+def pick_scores(
+    own: dict[str, float], context: dict[str, float], allowed: Optional[list[str]]
+) -> dict[str, float]:
+    """Language scores to use for one window.
+
+    A couple of seconds of audio often gives meaningless scores (everything
+    around 0.1), and the best of a short allowed list then wins by a hair. When
+    the window's own scores are not clear-cut among the allowed languages, use
+    the scores for the audio around it, which has enough speech to decide.
+    """
+    pool = [l for l in (allowed or []) if l in own] or list(own)
+    total = sum(own[l] for l in pool) or 1.0
+    best = max((own[l] for l in pool), default=0.0)
+    return own if best / total >= TRUST_SHARE and best >= 0.3 else context
+
+
 def smooth_languages(segments: list[TranscriptSegment]) -> list[TranscriptSegment]:
     """A single window whose language differs from two agreeing neighbours is
     almost always a wrong guess; give it the neighbours' language."""
@@ -149,6 +169,11 @@ def _transcribe_blocking(
         chunk = audio[int(c_start * SAMPLE_RATE) : int(c_end * SAMPLE_RATE)]
         lang, _prob, probs = model.detect_language(chunk)
         scores = dict(probs) if probs else {}
+        if not with_text and c_end - c_start < CONTEXT_S:
+            pad = (CONTEXT_S - (c_end - c_start)) / 2
+            wide = audio[int(max(0.0, c_start - pad) * SAMPLE_RATE) : int((c_end + pad) * SAMPLE_RATE)]
+            _l, _p, wide_probs = model.detect_language(wide)
+            scores = pick_scores(scores, dict(wide_probs) if wide_probs else {}, allowed_langs)
         # Only the languages the user said are spoken (when any are known to Whisper).
         pool = [l for l in (allowed_langs or []) if l in scores] or list(scores)
         ranked = sorted(pool, key=lambda l: -scores[l])[:2]

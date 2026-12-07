@@ -140,6 +140,44 @@ def label_segments(segments: Iterable[TranscriptSegment]) -> list[TranscriptSegm
     return out
 
 
+def absorb_short_runs(segments: list[TranscriptSegment], min_s: float) -> list[TranscriptSegment]:
+    """Relabel a short stretch of one language that sits between two stretches
+    of another language, so a few Arabic words inside Malayalam stay Malayalam.
+
+    A stretch is a run of neighbouring segments with the same language. Only
+    stretches shorter than ``min_s`` seconds with the same language on both
+    sides are changed; the beginning and end of the video are left alone.
+    """
+    if min_s <= 0:
+        return segments
+    ordered = sorted(segments, key=lambda s: (s.start_s, s.end_s))
+    while True:
+        runs: list[list[TranscriptSegment]] = []
+        for seg in ordered:
+            if runs and runs[-1][0].lang == seg.lang:
+                runs[-1].append(seg)
+            else:
+                runs.append([seg])
+        length = lambda r: max(s.end_s for s in r) - r[0].start_s
+        # One short stretch, or two in a row, between the same language on both sides.
+        cands = []
+        for i in range(1, len(runs) - 1):
+            for n in (1, 2):
+                if i + n >= len(runs):
+                    break
+                if runs[i - 1][0].lang != runs[i + n][0].lang:
+                    continue
+                group = [x for r in runs[i : i + n] for x in r]
+                if max(x.end_s for x in group) - group[0].start_s < min_s:
+                    cands.append((max(x.end_s for x in group) - group[0].start_s, i, n))
+        if not cands:
+            return ordered
+        _len, i, n = min(cands)
+        for r in runs[i : i + n]:
+            for seg in r:
+                seg.lang = runs[i - 1][0].lang
+
+
 def build_ranges(segments: list[TranscriptSegment]) -> list[dict]:
     """Merge neighbouring same-language segments into timeline ranges.
 

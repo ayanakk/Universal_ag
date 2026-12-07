@@ -130,12 +130,15 @@ export default function LanguageTimeline({
   const chooseEngine = (v: 'whisper' | 'elevenlabs') => { setEngine(v); localStorage.setItem('transcribeEngine', v); };
   const chooseModel = (v: string) => { setWhisperModel(v); localStorage.setItem('whisperModel', v); };
 
+  const [minRun, setMinRun] = useState(() => Number(localStorage.getItem('minRun') ?? '5'));
+  const chooseMinRun = (v: number) => { setMinRun(v); localStorage.setItem('minRun', String(v)); };
+
   const start = async () => {
     setError(null);
     setAnalysis({ status: 'running' });
     try {
       await api.transcribe(projectId, {
-        text: withText, engine, ...(engine === 'whisper' ? { model: whisperModel } : {}),
+        text: withText, engine, min_run: minRun, ...(engine === 'whisper' ? { model: whisperModel } : {}),
       });
     } catch (e: any) {
       setError(e.message);
@@ -431,6 +434,18 @@ export default function LanguageTimeline({
           ) : (
             <p className="readout">Sent to ElevenLabs and billed per hour of audio. Needs Speech-to-Text on your API key.</p>
           )}
+
+          <label className="modelpick">
+            <span className="readout">Short language changes</span>
+            <select value={minRun} disabled={running} onChange={(e) => chooseMinRun(Number(e.target.value))}>
+              <option value={0}>Keep every change</option>
+              <option value={3}>Ignore under 3 sec</option>
+              <option value={5}>Ignore under 5 sec</option>
+              <option value={8}>Ignore under 8 sec</option>
+              <option value={12}>Ignore under 12 sec</option>
+            </select>
+            <span className="readout">e.g. a few Arabic words inside Malayalam stay Malayalam.</span>
+          </label>
 
           <div className="radios" role="radiogroup" aria-label="What to produce">
             {([
