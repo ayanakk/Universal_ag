@@ -24,6 +24,36 @@ export type ProjectSettings = Partial<
   >
 >;
 
+export type AnalysisSegment = {
+  id: string;
+  speaker_id: string | null;
+  start_s: number;
+  end_s: number;
+  source_text: string | null;
+  lang: string | null;
+};
+
+export type LangRange = {
+  id: string;
+  lang: string;
+  start: number;
+  end: number;
+  segment_ids: string[];
+  selected: boolean;
+};
+
+export type Analysis =
+  | { status: 'none' }
+  | { status: 'running'; error?: null }
+  | { status: 'failed'; error: string }
+  | {
+      status: 'done';
+      source: 'whisper' | 'import';
+      duration: number;
+      segments: AnalysisSegment[];
+      ranges: LangRange[];
+    };
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   const data = await res.json().catch(() => ({}));
@@ -50,6 +80,11 @@ export const api = {
     fd.append('video', file);
     return request<Project>(`/api/projects/${id}/video`, { method: 'POST', body: fd });
   },
+  getAnalysis: (id: string) => request<Analysis>(`/api/projects/${id}/analysis`),
+  transcribe: (id: string) =>
+    request<{ status: string }>(`/api/projects/${id}/transcribe`, { method: 'POST' }),
+  editRanges: (id: string, edits: { id: string; lang?: string; selected?: boolean }[]) =>
+    request<Analysis>(`/api/projects/${id}/analysis/ranges`, json('PUT', edits)),
   convert: (id: string) =>
     request<{ job_id: string; status: string }>(`/api/projects/${id}/convert`, { method: 'POST' }),
 };

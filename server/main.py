@@ -31,6 +31,7 @@ app = FastAPI(title="Video Translator API")
 
 db.init_db()
 db.fail_interrupted_jobs()
+db.fail_interrupted_analyses()
 
 # CORS — allow the Vite dev server
 app.add_middleware(

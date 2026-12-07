@@ -165,3 +165,16 @@ async def convert_audio_to_mp3(
     await _run(cmd, context="ConvertAudio")
     return output_path
 
+
+
+async def extract_audio_wav(video_path: str, output_path: str) -> str:
+    """Decode a video's audio to mono 16 kHz WAV, the input speech models expect."""
+    await _run(
+        [
+            "ffmpeg", "-y", "-i", video_path,
+            "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+            output_path,
+        ],
+        context="Extract audio",
+    )
+    return output_path

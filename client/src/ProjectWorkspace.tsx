@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import type { Project } from './api';
 import { api } from './api';
+import LanguageTimeline from './LanguageTimeline';
 
 
 type TranscriptSegment = {
@@ -57,18 +58,6 @@ function formatClock(seconds: number): string {
   const s = Math.floor(seconds % 60);
   return `${m}:${String(s).padStart(2, '0')}`;
 }
-
-/**
- * The signal strip's bar heights. Fixed and deterministic — a stylised level
- * pattern that identifies the two lanes, not a reading of anyone's audio.
- */
-const BAR_COUNT = 88;
-const BAR_HEIGHTS = Array.from({ length: BAR_COUNT }, (_, i) => {
-  const noise = Math.sin(i * 12.9898) * 43758.5453;
-  const jitter = noise - Math.floor(noise);
-  const envelope = 0.4 + 0.6 * Math.abs(Math.sin(i / 9 + 0.6));
-  return Number((0.16 + 0.84 * jitter * envelope).toFixed(3));
-});
 
 /**
  * Every language ElevenLabs dubbing_v2 transcribes and dubs, transcribed from
@@ -180,6 +169,8 @@ export const COMMON_TARGETS = [
 /** Matches MAX_TARGET_LANGS in routes.py — every language is billed separately. */
 export const MAX_TARGETS = 8;
 
+const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+
 /** Source choices: "auto" lets ElevenLabs detect the spoken language. */
 export const SOURCE_LANGUAGES = [{ code: 'auto', name: 'Auto-detect' }, ...LANGUAGES];
 
@@ -202,20 +193,6 @@ const STAGES: { label: string; match: JobStatus[]; rangeOnly?: boolean }[] = [
   { label: 'Mix onto the video', match: ['downloading', 'merging'] },
 ];
 
-function Bars() {
-  return (
-    <>
-      {BAR_HEIGHTS.map((h, i) => (
-        <i
-          key={i}
-          className="bar"
-          style={{ '--h': h, '--i': i } as React.CSSProperties}
-        />
-      ))}
-    </>
-  );
-}
-
 type Props = {
   project: Project;
   onBack: () => void;
@@ -235,6 +212,68 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
   );
   const [uploading, setUploading] = useState(false);
   const [duration, setDuration] = useState<number | null>(null);
+  const [currentTime, setCurrentTime] = useState(0);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const playerRef = useRef<HTMLDivElement>(null);
+  const [playing, setPlaying] = useState(false);
+  const [rate, setRate] = useState(1);
+  const [muted, setMuted] = useState(false);
+
+  const seekTo = (t: number) => {
+    const v = videoRef.current;
+    if (!v) return;
+    const max = Number.isFinite(v.duration) ? v.duration : t;
+    v.currentTime = Math.max(0, Math.min(max, t));
+    setCurrentTime(v.currentTime);
+  };
+  const seekBy = (delta: number) => {
+    const v = videoRef.current;
+    if (v) seekTo(v.currentTime + delta);
+  };
+  const togglePlay = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.paused) v.play().catch(() => {});
+    else v.pause();
+  };
+  const toggleFullscreen = () => {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else playerRef.current?.requestFullscreen?.();
+  };
+  const changeRate = (r: number) => {
+    setRate(r);
+    if (videoRef.current) videoRef.current.playbackRate = r;
+  };
+
+  // Keyboard: Space/K play-pause, ←/→ 5 s, J/L 10 s, M mute, F fullscreen,
+  // < and > change speed. Ignored while typing in a field.
+  const keysRef = useRef({ seekBy, togglePlay, toggleFullscreen, changeRate, rate });
+  keysRef.current = { seekBy, togglePlay, toggleFullscreen, changeRate, rate };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName))) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || !videoRef.current) return;
+      const k = keysRef.current;
+      const speeds = SPEEDS;
+      const i = speeds.indexOf(k.rate);
+      switch (e.key) {
+        case ' ': case 'k': case 'K': k.togglePlay(); break;
+        case 'ArrowLeft': k.seekBy(-5); break;
+        case 'ArrowRight': k.seekBy(5); break;
+        case 'j': case 'J': k.seekBy(-10); break;
+        case 'l': case 'L': k.seekBy(10); break;
+        case 'm': case 'M': setMuted((m) => !m); break;
+        case 'f': case 'F': k.toggleFullscreen(); break;
+        case '<': k.changeRate(speeds[Math.max(0, (i < 0 ? 2 : i) - 1)]); break;
+        case '>': k.changeRate(speeds[Math.min(speeds.length - 1, (i < 0 ? 2 : i) + 1)]); break;
+        default: return;
+      }
+      e.preventDefault();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
   const [useSection, setUseSection] = useState(
     project.start_time !== null || project.end_time !== null
   );
@@ -599,22 +638,6 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
   const visibleStages = STAGES.filter((s) => !s.rangeOnly || useSection);
   const stageIndex = visibleStages.findIndex((s) => s.match.includes(status));
 
-  // ---- signal strip state -------------------------------------------------
-  const railTone =
-    status === 'failed' ? 'fail' : status === 'completed' ? 'done' : isProcessing ? 'run' : 'idle';
-
-  const railText = isProcessing
-    ? STATUS_LABELS[status] || status
-    : status === 'completed'
-      ? 'Dub ready'
-      : status === 'failed'
-        ? 'Dub failed'
-        : hasSource
-          ? 'Video saved — ready to dub'
-          : 'Awaiting source';
-
-  const railPct = status === 'idle' && !jobId ? '––' : `${progress}%`;
-
   return (
     <>
     <div className="sheet" data-armed={hasSource ? 'yes' : 'no'}>
@@ -638,9 +661,112 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
         )}
       </header>
 
-      <main className="desk">
-        {/* LEFT PANEL - 25% */}
-        <section className="media-stage">
+      <main className="workspace">
+        <input
+          ref={videoInputRef}
+          type="file"
+          accept="video/*"
+          onChange={handleVideoChange}
+          hidden
+        />
+
+        {videoPreview ? (
+          <LanguageTimeline
+            key={videoPreview}
+            projectId={project.id}
+            currentTime={currentTime}
+            videoDuration={duration}
+            onSeek={seekTo}
+            langName={nameOf}
+            langOptions={SOURCE_LANGUAGES.filter((l) => l.code !== 'auto')}
+            player={
+              <div className="player" ref={playerRef}>
+                <video
+                  ref={videoRef}
+                  src={videoPreview}
+                  muted={muted}
+                  onClick={togglePlay}
+                  onPlay={() => setPlaying(true)}
+                  onPause={() => setPlaying(false)}
+                  onRateChange={(e) => setRate(e.currentTarget.playbackRate)}
+                  onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                  onLoadedMetadata={(e) => {
+                    setDuration(e.currentTarget.duration);
+                    e.currentTarget.playbackRate = rate;
+                  }}
+                />
+                <div className="player-controls">
+                  <button type="button" onClick={togglePlay} aria-label={playing ? 'Pause' : 'Play'} title="Play / pause (Space)">
+                    {playing ? (
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" /><rect x="14" y="5" width="4" height="14" /></svg>
+                    ) : (
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="7,4 20,12 7,20" /></svg>
+                    )}
+                  </button>
+                  <button type="button" onClick={() => seekBy(-5)} title="Back 5 s (←)">−5s</button>
+                  <button type="button" onClick={() => seekBy(5)} title="Forward 5 s (→)">+5s</button>
+                  <span className="player-time">
+                    {formatClock(currentTime)} / {duration !== null ? formatClock(duration) : '--:--'}
+                  </span>
+                  <span style={{ marginLeft: 'auto' }} />
+                  <select
+                    value={rate}
+                    onChange={(e) => changeRate(Number(e.target.value))}
+                    aria-label="Playback speed"
+                    title="Playback speed (< and >)"
+                  >
+                    {SPEEDS.map((r) => (
+                      <option key={r} value={r}>{r}×</option>
+                    ))}
+                  </select>
+                  <button type="button" onClick={() => setMuted((m) => !m)} title="Mute (M)">
+                    {muted ? 'Muted' : 'Sound'}
+                  </button>
+                  <button type="button" onClick={toggleFullscreen} title="Fullscreen (F)">⛶</button>
+                </div>
+                <div className="player-info">
+                  <b>{videoMeta?.name}</b>
+                  <span>
+                    {videoMeta && `${(videoMeta.size / (1024 * 1024)).toFixed(1)} MB`}
+                    {duration !== null && ` · ${formatClock(duration)}`}
+                  </span>
+                  {!isProcessing && (
+                    <button
+                      type="button"
+                      className="again"
+                      disabled={uploading}
+                      onClick={() => videoInputRef.current?.click()}
+                    >
+                      {uploading ? 'Uploading…' : 'Replace video'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            }
+          />
+        ) : (
+                <button
+                  type="button"
+                  className={`dropzone ${dragOver ? 'over' : ''}`}
+                  onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+                  onDragLeave={() => setDragOver(false)}
+                  onDrop={handleDrop}
+                  onClick={() => videoInputRef.current?.click()}
+                >
+                  <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="17 8 12 3 7 8" />
+                    <line x1="12" y1="3" x2="12" y2="15" />
+                  </svg>
+                  <strong>{uploading ? 'Uploading…' : 'Drop a video here'}</strong>
+                  <em>{uploading ? 'saving to this project' : 'or click to browse'}</em>
+                  <span className="filetypes">mp4 · mov · avi · mkv · webm</span>
+                </button>
+        )}
+
+        {hasSource && (
+          <section className="settings">
+            <div className="settings-col">
           <div style={{ display: 'flex', gap: '24px', flexWrap: 'wrap' }}>
             {hasSource && (
               <div style={{ flex: 2, minWidth: '300px', display: 'flex', gap: '16px' }}>
@@ -724,127 +850,8 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
               )}
             </div>
           )}
-
-          <div className="strip">
-            <div className="lane-track">
-              <div className="lane lane-src">
-                <Bars />
-              </div>
-              <div className="lane lane-dub">
-                <div className="lane-ghost" aria-hidden="true">
-                  <Bars />
-                </div>
-                <div
-                  className="lane-inner"
-                  style={{ clipPath: `inset(0 ${100 - progress}% 0 0)` }}
-                >
-                  <Bars />
-                </div>
-              </div>
-              {isProcessing && progress > 0 && (
-                <div className="playhead" style={{ left: `${progress}%` }} />
-              )}
             </div>
-            <div className="rail" data-tone={railTone}>
-              <span className="rail-state">
-                <i className="pip" />
-                <span>{railText}</span>
-              </span>
-              <span className="rail-pct">{railPct}</span>
-            </div>
-          </div>
-
-          <div className="media-content">
-            {(videoPreview ? (
-                <div className="preview">
-                  <video
-                    src={videoPreview}
-                    controls
-                    onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
-                  />
-                  <div className="filecard">
-                    <b>{videoMeta?.name}</b>
-                    <span>
-                      {videoMeta && `${(videoMeta.size / (1024 * 1024)).toFixed(1)} MB`}
-                      {duration !== null && ` · ${formatClock(duration)}`}
-                    </span>
-                    {!isProcessing && (
-                      <button
-                        type="button"
-                        className="again"
-                        disabled={uploading}
-                        onClick={() => videoInputRef.current?.click()}
-                        style={{ marginLeft: 'auto' }}
-                      >
-                        {uploading ? 'Uploading…' : 'Replace video'}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  className={`dropzone ${dragOver ? 'over' : ''}`}
-                  onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-                  onDragLeave={() => setDragOver(false)}
-                  onDrop={handleDrop}
-                  onClick={() => videoInputRef.current?.click()}
-                >
-                  <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                    <polyline points="17 8 12 3 7 8" />
-                    <line x1="12" y1="3" x2="12" y2="15" />
-                  </svg>
-                  <strong>{uploading ? 'Uploading…' : 'Drop a video here'}</strong>
-                  <em>{uploading ? 'saving to this project' : 'or click to browse'}</em>
-                  <span className="filetypes">mp4 · mov · avi · mkv · webm</span>
-                </button>
-              ))}
-
-            <input
-              ref={videoInputRef}
-              type="file"
-              accept="video/*"
-              onChange={handleVideoChange}
-              hidden
-            />
-
-
-            {hasSource && (
-              <div style={{ opacity: 0.6, fontSize: '13px', textAlign: 'center', marginTop: '10px' }}>
-                <p>Each speaker's voice is cloned from the video's own audio and carried into the dubbed track.</p>
-              </div>
-            )}
-
-            {segments.length > 0 && (
-              <div className="transcript-preview" style={{ marginTop: '24px', textAlign: 'left', width: '100%', display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-                <h3 style={{ fontSize: '14px', marginBottom: '12px', borderBottom: '1px solid var(--rule)', paddingBottom: '8px', color: 'var(--ink)' }}>
-                  Generated Transcript Preview
-                </h3>
-                <div className="segments-list" style={{ flex: 1, overflowY: 'auto', paddingRight: '8px', paddingBottom: '20px' }}>
-                  {segments.map((seg, idx) => (
-                    <div key={seg.id || idx} className="segment-card" style={{ padding: '14px', background: 'var(--panel)', marginBottom: '10px', borderRadius: '8px', border: '1px solid var(--rule)' }}>
-                      <div className="segment-meta" style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', color: 'var(--ink-mute)', marginBottom: '6px' }}>
-                        <span>{formatClock(seg.start_s)} - {formatClock(seg.end_s)}</span>
-                        {seg.speaker_id && <span>Speaker {seg.speaker_id}</span>}
-                      </div>
-                      {seg.source_text && (
-                        <p className="segment-source" style={{ fontSize: '13.5px', opacity: 0.85, marginBottom: '6px' }}>{seg.source_text}</p>
-                      )}
-                      <p className="segment-translation" style={{ fontSize: '14px', margin: 0, fontWeight: 500, color: 'var(--ink)' }}>
-                        {seg.translation || seg.source_text}
-                      </p>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        </section>
-      <aside className="controls">
-        <div className="controls-inner">
-          {hasSource ? (
-            <>
+            <div className="settings-col">
               <section className="control-group">
                 <p className="row-label">Range</p>
                 <div className="row-body">
@@ -956,7 +963,8 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
                   </p>
                 </div>
               </section>
-
+            </div>
+            <div className="settings-col">
               <section className="control-group" style={{ borderBottom: 'none' }}>
                 <div className="render-actions">
                   {status === 'idle' && (
@@ -1126,22 +1134,35 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
                   )}
                 </div>
               </section>
-            </>
-          ) : (
-            <div style={{ textAlign: 'center', opacity: 0.5, fontSize: '13px' }}>
-              <p>Add a video to begin</p>
             </div>
-          )}
-        </div>
-      </aside>
+          </section>
+        )}
 
-        {/* RIGHT PANEL - 75% */}
-        </main>
+            {segments.length > 0 && (
+              <div className="transcript-preview" style={{ marginTop: '24px', textAlign: 'left', width: '100%', display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+                <h3 style={{ fontSize: '14px', marginBottom: '12px', borderBottom: '1px solid var(--rule)', paddingBottom: '8px', color: 'var(--ink)' }}>
+                  Generated Transcript Preview
+                </h3>
+                <div className="segments-list" style={{ flex: 1, overflowY: 'auto', paddingRight: '8px', paddingBottom: '20px' }}>
+                  {segments.map((seg, idx) => (
+                    <div key={seg.id || idx} className="segment-card" style={{ padding: '14px', background: 'var(--panel)', marginBottom: '10px', borderRadius: '8px', border: '1px solid var(--rule)' }}>
+                      <div className="segment-meta" style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', color: 'var(--ink-mute)', marginBottom: '6px' }}>
+                        <span>{formatClock(seg.start_s)} - {formatClock(seg.end_s)}</span>
+                        {seg.speaker_id && <span>Speaker {seg.speaker_id}</span>}
+                      </div>
+                      {seg.source_text && (
+                        <p className="segment-source" style={{ fontSize: '13.5px', opacity: 0.85, marginBottom: '6px' }}>{seg.source_text}</p>
+                      )}
+                      <p className="segment-translation" style={{ fontSize: '14px', margin: 0, fontWeight: 500, color: 'var(--ink)' }}>
+                        {seg.translation || seg.source_text}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+      </main>
 
-      <footer className="colophon">
-        <span>ElevenLabs dubbing · transcribe, translate, clone</span>
-      </footer>
-      {/* Read-only Transcript Preview below video logic is moved to media-content area */}
     </div>
 
       {/* ── Credit Approval Modal ───────────────────────────────────────── */}

@@ -1,0 +1,248 @@
+import importlib
+import io
+import sqlite3
+
+import pytest
+from fastapi.testclient import TestClient
+
+from server.models import TranscriptSegment
+from server.services import langdetect
+from server.services.whisper_stt import plan_chunks
+
+# Same shape as a dubbing_v2 transcript: Arabic first, then Malayalam.
+DUBBING_SEGMENTS = [
+    {"id": "a1", "speaker_id": "speaker_0", "start_s": 0.88, "end_s": 2.84,
+     "source_text": "بسم الله الرحمن الرحيم", "translation": "بسم الله الرحمن الرحيم"},
+    {"id": "a2", "speaker_id": "speaker_0", "start_s": 4.5, "end_s": 9.76,
+     "source_text": "الحمد لله الذي هدانا لهذا", "translation": "x"},
+    {"id": "m1", "speaker_id": "speaker_0", "start_s": 24.5, "end_s": 25.64,
+     "source_text": "കാരുണ്യവാനായ", "translation": "May the most Merciful"},
+    {"id": "m2", "speaker_id": "speaker_0", "start_s": 26.9, "end_s": 29.64,
+     "source_text": "സർവ്വലോക നിയന്താവായ അല്ലാഹുവിന്റെ", "translation": "y"},
+]
+
+
+def _segs(items=DUBBING_SEGMENTS):
+    return [TranscriptSegment(**s) for s in items]
+
+
+# ---- langdetect ------------------------------------------------------------
+
+def test_script_decides_when_unambiguous():
+    assert langdetect.resolve_lang("കാരുണ്യവാനായ") == "ml"
+    # model says Arabic but the text is Malayalam: script wins
+    assert langdetect.resolve_lang("കാരുണ്യവാനായ", hint="ar") == "ml"
+
+
+def test_shared_script_keeps_agreeing_model_hint():
+    assert langdetect.resolve_lang("بسم الله") == "ar"
+    assert langdetect.resolve_lang("یہ اردو ہے", hint="ur") == "ur"
+    assert langdetect.resolve_lang("بسم الله", hint="ml") == "ar"  # disagreeing hint dropped
+
+
+def test_latin_needs_the_model():
+    assert langdetect.resolve_lang("hello there") == langdetect.UNKNOWN
+    assert langdetect.resolve_lang("hello there", hint="en") == "en"
+    assert langdetect.resolve_lang("...", hint="en") == "en"
+
+
+def test_build_ranges_merges_and_splits_in_the_gap():
+    segs = langdetect.label_segments(_segs())
+    ranges = langdetect.build_ranges(segs)
+    assert [r["lang"] for r in ranges] == ["ar", "ml"]
+    assert ranges[0]["segment_ids"] == ["a1", "a2"]
+    # boundary is the middle of the silence between 9.76 and 24.5
+    assert ranges[0]["end"] == ranges[1]["start"] == pytest.approx((9.76 + 24.5) / 2, abs=1e-3)
+    assert ranges[0]["start"] == 0.88 and ranges[1]["end"] == 29.64
+    assert all(r["selected"] for r in ranges)
+
+
+def test_alternating_languages_do_not_merge():
+    items = [
+        {"id": "1", "start_s": 0, "end_s": 1, "source_text": "بسم الله"},
+        {"id": "2", "start_s": 2, "end_s": 3, "source_text": "കാരുണ്യവാനായ"},
+        {"id": "3", "start_s": 4, "end_s": 5, "source_text": "الحمد لله"},
+    ]
+    ranges = langdetect.build_ranges(langdetect.label_segments(_segs(items)))
+    assert [r["lang"] for r in ranges] == ["ar", "ml", "ar"]
+
+
+def test_plan_chunks_respects_gap_and_max_length():
+    assert plan_chunks([(0, 5), (5.3, 9)]) == [(0, 9)]            # close: joined
+    assert plan_chunks([(0, 5), (7, 9)]) == [(0, 5), (7, 9)]      # far apart: split
+    assert plan_chunks([(0, 20), (20.2, 30)]) == [(0, 20), (20.2, 30)]  # too long: split
+    assert plan_chunks([]) == []
+
+
+# ---- routes ----------------------------------------------------------------
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    monkeypatch.setenv("UNIVERSAL_AG_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("UNIVERSAL_AG_PROJECTS_DIR", str(tmp_path / "projects"))
+    import server.paths, server.db
+    importlib.reload(server.paths)
+    importlib.reload(server.db)
+    import server.services.pipeline, server.routes, server.project_routes, server.main
+    for m in (server.services.pipeline, server.routes, server.project_routes, server.main):
+        importlib.reload(m)
+    return TestClient(server.main.app)
+
+
+def _project_with_video(client):
+    pid = client.post("/api/projects", json={"name": "P"}).json()["id"]
+    client.post(f"/api/projects/{pid}/video", files={"video": ("c.mp4", io.BytesIO(b"v"), "video/mp4")})
+    return pid
+
+
+def test_analysis_before_transcribe_and_without_video(client):
+    pid = client.post("/api/projects", json={"name": "P"}).json()["id"]
+    assert client.get(f"/api/projects/{pid}/analysis").json() == {"status": "none"}
+    assert client.post(f"/api/projects/{pid}/transcribe").status_code == 400
+    assert client.get("/api/projects/nope/analysis").status_code == 404
+
+
+def test_import_edit_and_persist(client):
+    pid = client.post("/api/projects", json={"name": "P"}).json()["id"]
+    r = client.post(f"/api/projects/{pid}/analysis/import", json=DUBBING_SEGMENTS)
+    assert r.status_code == 200
+    a = r.json()
+    assert a["status"] == "done" and a["source"] == "import"
+    assert [x["lang"] for x in a["ranges"]] == ["ar", "ml"]
+    assert a["duration"] == pytest.approx(29.64)
+
+    # also accepts {"segments": [...]} and "text" instead of "source_text"
+    r = client.post(f"/api/projects/{pid}/analysis/import",
+                    json={"segments": [{"start_s": 0, "end_s": 1, "text": "بسم الله"}]})
+    assert r.status_code == 200 and r.json()["ranges"][0]["lang"] == "ar"
+    client.post(f"/api/projects/{pid}/analysis/import", json=DUBBING_SEGMENTS)
+
+    r = client.put(f"/api/projects/{pid}/analysis/ranges",
+                   json=[{"id": "r0", "selected": False}, {"id": "r1", "lang": "ml"}])
+    a = r.json()
+    assert a["ranges"][0]["selected"] is False and a["ranges"][1]["selected"] is True
+
+    # relabel flows down to the segments and survives a re-read
+    client.put(f"/api/projects/{pid}/analysis/ranges", json=[{"id": "r0", "lang": "ur"}])
+    got = client.get(f"/api/projects/{pid}/analysis").json()
+    assert got["ranges"][0]["lang"] == "ur"
+    assert {s["lang"] for s in got["segments"] if s["id"] in ("a1", "a2")} == {"ur"}
+
+    assert client.put(f"/api/projects/{pid}/analysis/ranges", json=[{"id": "zz"}]).status_code == 404
+    assert client.put(f"/api/projects/{pid}/analysis/ranges", json=[{"id": "r0", "lang": " "}]).status_code == 400
+    assert client.post(f"/api/projects/{pid}/analysis/import", json=[]).status_code == 400
+    assert client.post(f"/api/projects/{pid}/analysis/import", json=[{"start_s": "x"}]).status_code == 400
+
+
+def test_edit_requires_analysis(client):
+    pid = client.post("/api/projects", json={"name": "P"}).json()["id"]
+    assert client.put(f"/api/projects/{pid}/analysis/ranges", json=[]).status_code == 409
+
+
+def test_transcribe_runs_in_background_with_mocked_whisper(client, monkeypatch):
+    import server.project_routes as pr
+
+    async def fake_duration(path): return 30.0
+    async def fake_extract(video, out):
+        open(out, "wb").write(b"wav"); return out
+    async def fake_whisper(wav, allowed=None):
+        return [TranscriptSegment(id="x1", start_s=0, end_s=2, source_text="بسم الله", lang="ar"),
+                TranscriptSegment(id="x2", start_s=3, end_s=5, source_text="കാരുണ്യവാനായ", lang="ml")]
+    monkeypatch.setattr(pr, "get_video_duration", fake_duration)
+    monkeypatch.setattr(pr, "extract_audio_wav", fake_extract)
+    monkeypatch.setattr(pr.whisper_stt, "transcribe", fake_whisper)
+
+    pid = _project_with_video(client)
+    assert client.post(f"/api/projects/{pid}/transcribe").json() == {"status": "running"}
+    a = client.get(f"/api/projects/{pid}/analysis").json()  # TestClient runs the task before returning
+    assert a["status"] == "done" and a["source"] == "whisper" and a["duration"] == 30.0
+    assert [r["lang"] for r in a["ranges"]] == ["ar", "ml"]
+
+    # replacing the video discards the stale transcript
+    client.post(f"/api/projects/{pid}/video", files={"video": ("d.mp4", io.BytesIO(b"w"), "video/mp4")})
+    assert client.get(f"/api/projects/{pid}/analysis").json() == {"status": "none"}
+
+
+def test_transcribe_failure_is_reported_and_retryable(client, monkeypatch):
+    import server.project_routes as pr
+
+    async def fake_duration(path): return 10.0
+    async def boom(video, out): raise RuntimeError("ffmpeg failed: no audio stream")
+    monkeypatch.setattr(pr, "get_video_duration", fake_duration)
+    monkeypatch.setattr(pr, "extract_audio_wav", boom)
+
+    pid = _project_with_video(client)
+    client.post(f"/api/projects/{pid}/transcribe")
+    a = client.get(f"/api/projects/{pid}/analysis").json()
+    assert a["status"] == "failed" and "no audio stream" in a["error"]
+    assert client.post(f"/api/projects/{pid}/transcribe").status_code == 200  # retry allowed
+
+
+def test_running_guard_and_restart_recovery(client):
+    import server.db as db
+    pid = _project_with_video(client)
+    db.update_project(pid, analysis={"status": "running"})
+    assert client.post(f"/api/projects/{pid}/transcribe").status_code == 409
+    assert db.fail_interrupted_analyses() == 1
+    assert client.get(f"/api/projects/{pid}/analysis").json()["status"] == "failed"
+
+
+def test_migration_adds_analysis_column_to_old_database(tmp_path, monkeypatch):
+    monkeypatch.setenv("UNIVERSAL_AG_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("UNIVERSAL_AG_PROJECTS_DIR", str(tmp_path / "projects"))
+    import server.paths, server.db as db
+    importlib.reload(server.paths); importlib.reload(db)
+    (tmp_path / "data").mkdir()
+    conn = sqlite3.connect(tmp_path / "data" / "app.db")
+    conn.executescript("""CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '', source_lang TEXT NOT NULL DEFAULT 'ml',
+        target_langs TEXT NOT NULL DEFAULT '["en"]', subtitles INTEGER NOT NULL DEFAULT 1,
+        output_type TEXT NOT NULL DEFAULT 'video', start_time REAL, end_time REAL, source_url TEXT,
+        video_filename TEXT, video_path TEXT, video_size INTEGER, last_job_id TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        INSERT INTO projects (id,name,created_at,updated_at) VALUES ('old','Old','t','t');""")
+    conn.commit(); conn.close()
+
+    db.init_db()
+    db.init_db()  # idempotent
+    p = db.get_project("old")
+    assert p["name"] == "Old" and p["analysis"] is None
+    db.update_project("old", analysis={"status": "done"})
+    assert db.get_project("old")["analysis"] == {"status": "done"}
+
+
+# ---- whisper wiring (fake model; the real model is exercised on a real machine)
+
+def test_whisper_pipeline_with_fake_model(tmp_path, monkeypatch):
+    import wave
+    import numpy as np
+    import faster_whisper.vad as vad
+    from server.services import whisper_stt as w
+
+    wav = tmp_path / "a.wav"
+    with wave.open(str(wav), "wb") as f:
+        f.setnchannels(1); f.setsampwidth(2); f.setframerate(16000)
+        f.writeframes((np.zeros(16000 * 40)).astype("int16").tobytes())
+    assert len(w.read_wav(str(wav))) == 16000 * 40
+
+    class Part:
+        def __init__(self, s, e, t): self.start, self.end, self.text = s, e, t
+
+    class FakeModel:
+        def detect_language(self, chunk):
+            # first chunk sounds Arabic, second Malayalam; 'en' is the overall favourite
+            lang = "ar" if self.calls == 0 else "ml"
+            self.calls += 1
+            return "en", 0.9, [("en", 0.9), ("ar", 0.05 if lang == "ml" else 0.5), ("ml", 0.5 if lang == "ml" else 0.05)]
+        calls = 0
+        def transcribe(self, chunk, language=None, **kw):
+            text = "بسم الله" if language == "ar" else "കാരുണ്യവാനായ"
+            return [Part(0.5, 2.0, text)], None
+
+    monkeypatch.setattr(w, "_load_model", lambda: FakeModel())
+    monkeypatch.setattr(vad, "get_speech_timestamps",
+                        lambda audio, opts=None: [{"start": 16000 * 1, "end": 16000 * 5},
+                                                  {"start": 16000 * 30, "end": 16000 * 35}])
+    segs = w._transcribe_blocking(str(wav), ["ar", "ml"])  # 'en' not allowed
+    assert [(s.lang, s.start_s, s.end_s) for s in segs] == [("ar", 1.5, 3.0), ("ml", 30.5, 32.0)]
+    assert [langdetect.resolve_lang(s.source_text, s.lang) for s in segs] == ["ar", "ml"]

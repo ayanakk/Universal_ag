@@ -5,9 +5,11 @@ from __future__ import annotations
 import os
 import shutil
 import uuid
+from datetime import datetime
 from typing import Any, Optional
 
-from fastapi import APIRouter, BackgroundTasks, File, UploadFile
+from fastapi import APIRouter, Body, BackgroundTasks, File, UploadFile
+from pydantic import BaseModel
 from fastapi.responses import FileResponse, JSONResponse
 
 from server import db, paths
@@ -17,7 +19,10 @@ from server.models import (
     ProjectCreate,
     ProjectResponse,
     ProjectUpdate,
+    TranscriptSegment,
 )
+from server.services import langdetect, whisper_stt
+from server.services.ffmpeg_utils import extract_audio_wav, get_video_duration
 from server.routes import MAX_TARGET_LANGS
 from server.services.pipeline import create_job, get_job, run_pipeline
 
@@ -179,6 +184,7 @@ async def upload_video(project_id: str, video: UploadFile = File(...)):
         video_path=dest,
         video_size=os.path.getsize(dest),
         source_url=None,
+        analysis=None,  # a transcript of the old video no longer applies
     )
     return _to_response(updated)  # type: ignore[arg-type]
 
@@ -221,3 +227,147 @@ async def convert_project(project_id: str, background_tasks: BackgroundTasks):
         status=job.status.value,
         message=f"Dubbing into {len(job.target_langs)} language(s)",
     )
+
+
+# ---------------------------------------------------------------------------
+# Transcription and the language timeline
+# ---------------------------------------------------------------------------
+
+
+class RangeEdit(BaseModel):
+    id: str
+    lang: Optional[str] = None
+    selected: Optional[bool] = None
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _build_analysis(
+    segments: list[TranscriptSegment], duration: Optional[float], source: str
+) -> dict[str, Any]:
+    langdetect.label_segments(segments)
+    ordered = sorted(segments, key=lambda s: (s.start_s, s.end_s))
+    end = max((s.end_s for s in ordered), default=0.0)
+    return {
+        "status": "done",
+        "error": None,
+        "source": source,
+        "duration": max(duration or 0.0, end),
+        "segments": [s.model_dump() for s in ordered],
+        "ranges": langdetect.build_ranges(ordered),
+        "updated_at": _now(),
+    }
+
+
+async def _run_transcribe(project_id: str) -> None:
+    """Background task: audio -> Whisper -> labelled segments -> saved ranges."""
+    wav = os.path.join(paths.project_dir(project_id), "audio_16k.wav")
+    try:
+        project = db.get_project(project_id)
+        if not project or not project["video_path"]:
+            raise RuntimeError("Project has no video")
+        duration = await get_video_duration(project["video_path"])
+        await extract_audio_wav(project["video_path"], wav)
+        segments = await whisper_stt.transcribe(wav)
+        analysis = _build_analysis(segments, duration, "whisper")
+    except Exception as exc:
+        print(f"[{project_id}] Transcription failed: {exc!r}")
+        analysis = {"status": "failed", "error": str(exc) or repr(exc), "updated_at": _now()}
+    finally:
+        if os.path.exists(wav):
+            os.remove(wav)
+    if db.get_project(project_id):  # the project may have been deleted meanwhile
+        db.update_project(project_id, analysis=analysis)
+
+
+@router.post("/{project_id}/transcribe")
+async def transcribe_project(project_id: str, background_tasks: BackgroundTasks):
+    """Transcribe the saved video locally (no ElevenLabs credits)."""
+    project = db.get_project(project_id)
+    if not project:
+        return _error(404, "Project not found")
+    if not (project["video_path"] and os.path.isfile(project["video_path"])):
+        return _error(400, "Add a video to this project first")
+    if (project["analysis"] or {}).get("status") == "running":
+        return _error(409, "Transcription is already running")
+
+    db.update_project(
+        project_id, analysis={"status": "running", "error": None, "updated_at": _now()}
+    )
+    background_tasks.add_task(_run_transcribe, project_id)
+    return {"status": "running"}
+
+
+@router.get("/{project_id}/analysis")
+async def get_analysis(project_id: str):
+    project = db.get_project(project_id)
+    if not project:
+        return _error(404, "Project not found")
+    return project["analysis"] or {"status": "none"}
+
+
+@router.post("/{project_id}/analysis/import")
+async def import_transcript(project_id: str, body: Any = Body(...)):
+    """Build the timeline from an existing dubbing-format transcript.json."""
+    project = db.get_project(project_id)
+    if not project:
+        return _error(404, "Project not found")
+    raw = body.get("segments") if isinstance(body, dict) else body
+    if not isinstance(raw, list) or not raw:
+        return _error(400, "Expected a non-empty list of segments")
+
+    segments: list[TranscriptSegment] = []
+    try:
+        for i, item in enumerate(raw):
+            item = dict(item)
+            item.setdefault("id", f"s{i}")
+            if "source_text" not in item and "text" in item:
+                item["source_text"] = item["text"]
+            item.setdefault("speaker_id", None)
+            segments.append(TranscriptSegment(**item))
+    except Exception as exc:
+        return _error(400, f"Invalid segment: {exc}")
+
+    duration = None
+    if project["video_path"] and os.path.isfile(project["video_path"]):
+        try:
+            duration = await get_video_duration(project["video_path"])
+        except Exception:
+            pass
+    analysis = _build_analysis(segments, duration, "import")
+    db.update_project(project_id, analysis=analysis)
+    return analysis
+
+
+@router.put("/{project_id}/analysis/ranges")
+async def save_ranges(project_id: str, edits: list[RangeEdit]):
+    """Relabel a range's language and/or tick it for dubbing."""
+    project = db.get_project(project_id)
+    if not project:
+        return _error(404, "Project not found")
+    analysis = project["analysis"]
+    if not analysis or analysis.get("status") != "done":
+        return _error(409, "Nothing to edit yet — transcribe first")
+
+    by_id = {r["id"]: r for r in analysis["ranges"]}
+    segs = {s["id"]: s for s in analysis["segments"]}
+    for e in edits:
+        r = by_id.get(e.id)
+        if r is None:
+            return _error(404, f"Unknown range '{e.id}'")
+        if e.lang is not None:
+            lang = e.lang.strip()
+            if not lang:
+                return _error(400, "lang cannot be empty")
+            r["lang"] = lang
+            for sid in r["segment_ids"]:
+                if sid in segs:
+                    segs[sid]["lang"] = lang
+        if e.selected is not None:
+            r["selected"] = e.selected
+
+    analysis["updated_at"] = _now()
+    db.update_project(project_id, analysis=analysis)
+    return analysis

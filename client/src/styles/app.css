@@ -1133,3 +1133,301 @@ button:disabled {
   color: var(--paper);
 }
 
+
+/* ------------------------------------------------------ project page ---- */
+
+.sheet:has(.workspace) {
+  max-width: 1400px;
+  padding-top: 28px;
+}
+
+.workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  margin-top: 8px;
+}
+
+/* Player (left) and transcript (right) side by side. */
+.stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 380px;
+  gap: 20px;
+  align-items: stretch;
+}
+
+.stage-main {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.player {
+  background: #000;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.player video {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  max-height: 70vh;
+  background: #000;
+  object-fit: contain;
+}
+
+.player-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: #1c1f24;
+  color: #e6e8e3;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+.player-controls button,
+.player-controls select {
+  background: transparent;
+  color: inherit;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 3px;
+  padding: 5px 9px;
+  font: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+}
+
+.player-controls select option {
+  background: #1c1f24;
+  color: #e6e8e3;
+}
+
+.player-controls button:hover,
+.player-controls select:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.player-time {
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.player video {
+  cursor: pointer;
+}
+
+/* Fullscreen keeps the custom controls: the whole .player goes fullscreen. */
+.player:fullscreen {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.player:fullscreen video {
+  max-height: none;
+  height: 100%;
+  flex: 1;
+  min-height: 0;
+}
+
+.player-info {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 12px;
+  background: var(--ink);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: #8b929b;
+}
+
+.player-info b {
+  font-weight: 400;
+  color: #e6e8e3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.player-info .again {
+  margin-left: auto;
+}
+
+/* Language timeline directly under the player. */
+.timeline-bar {
+  position: relative;
+  height: 30px;
+  background: var(--panel);
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.timeline-block {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  opacity: 0.85;
+  border-right: 1px solid rgba(255, 255, 255, 0.6);
+}
+
+.timeline-bar {
+  touch-action: none;
+  user-select: none;
+}
+
+.timeline-hover {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(20, 22, 26, 0.55);
+  pointer-events: none;
+}
+
+.timeline-hover span {
+  position: absolute;
+  top: 2px;
+  left: 4px;
+  padding: 1px 4px;
+  background: var(--ink);
+  color: #fff;
+  font-family: var(--mono);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.timeline-head {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: #fff;
+  box-shadow: 0 0 0 1px var(--ink);
+  pointer-events: none;
+}
+
+.timeline-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin-top: 10px;
+}
+
+.timeline-range {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.timeline-range i {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.timeline-range button {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.timeline-range select {
+  font: inherit;
+  padding: 1px 4px;
+  background: var(--panel);
+  color: var(--ink);
+  border: 1px solid var(--rule);
+}
+
+/* Transcript panel: as tall as the player column, scrolls inside. */
+.stage-side {
+  position: relative;
+  min-height: 380px;
+}
+
+.stage-side-inner {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background: var(--panel);
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+}
+
+.stage-side-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.stage-lines {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  position: relative;
+}
+
+.line {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 10px;
+  background: #fff;
+  border-left: 4px solid var(--rule);
+  cursor: pointer;
+  font-size: 14px;
+}
+
+.line:hover {
+  background: var(--signal-wash);
+}
+
+.line[data-active='true'] {
+  background: var(--signal-wash);
+  outline: 1px solid var(--signal);
+}
+
+/* Dubbing settings below the player. */
+.settings {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 32px;
+  padding-top: 20px;
+  border-top: 1px solid var(--rule);
+  align-items: start;
+}
+
+.settings-col {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+@media (max-width: 1000px) {
+  .stage,
+  .settings {
+    grid-template-columns: 1fr;
+  }
+  .stage-side {
+    min-height: 320px;
+  }
+}

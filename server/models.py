@@ -69,6 +69,9 @@ class TranscriptSegment(BaseModel):
     end_s: float
     source_text: Optional[str] = None
     translation: Optional[str] = None
+    # Spoken language of this segment, when something has worked it out
+    # (local transcription, or a script check). Dubbing transcripts omit it.
+    lang: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------

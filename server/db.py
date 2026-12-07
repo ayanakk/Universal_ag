@@ -30,6 +30,7 @@ _PROJECT_COLUMNS = (
     "video_path",
     "video_size",
     "last_job_id",
+    "analysis",
 )
 
 _SCHEMA = """
@@ -48,6 +49,7 @@ CREATE TABLE IF NOT EXISTS projects (
     video_path     TEXT,
     video_size     INTEGER,
     last_job_id    TEXT,
+    analysis       TEXT,
     created_at     TEXT NOT NULL,
     updated_at     TEXT NOT NULL
 );
@@ -86,6 +88,10 @@ def init_db() -> None:
     with _conn() as c:
         c.execute("PRAGMA journal_mode = WAL")
         c.executescript(_SCHEMA)
+        # Databases created before the analysis column existed.
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(projects)")}
+        if "analysis" not in cols:
+            c.execute("ALTER TABLE projects ADD COLUMN analysis TEXT")
 
 
 def fail_interrupted_jobs() -> int:
@@ -106,6 +112,18 @@ def fail_interrupted_jobs() -> int:
     return len(rows)
 
 
+def fail_interrupted_analyses() -> int:
+    """A transcription running when the server stopped will never finish."""
+    n = 0
+    for p in list_projects():
+        a = p.get("analysis")
+        if a and a.get("status") == "running":
+            a.update(status="failed", error="Interrupted by a server restart")
+            update_project(p["id"], analysis=a)
+            n += 1
+    return n
+
+
 # ---------------------------------------------------------------------------
 # Projects
 # ---------------------------------------------------------------------------
@@ -115,6 +133,7 @@ def _project_from_row(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
     d["target_langs"] = json.loads(d["target_langs"])
     d["subtitles"] = bool(d["subtitles"])
+    d["analysis"] = json.loads(d["analysis"]) if d.get("analysis") else None
     return d
 
 
@@ -123,6 +142,8 @@ def _encode(field: str, value: Any) -> Any:
         return json.dumps(value)
     if field == "subtitles":
         return 1 if value else 0
+    if field == "analysis":
+        return json.dumps(value)
     return value
 
 

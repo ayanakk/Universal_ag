@@ -229,3 +229,29 @@ Job routes (`/api/status`, `/api/download`, `/api/subtitles`, `/api/transcript`,
 `/api/convert-url` still work and create a project automatically.
 
 Run the tests with `venv/bin/python -m pytest tests`.
+
+## Transcribe and language timeline
+
+Under the video, **Transcribe** runs speech-to-text **locally** (faster-whisper,
+no ElevenLabs credits). The speech is cut at pauses, each chunk's language is
+detected, and the result is shown as a colour-coded timeline plus a scrollable
+transcript (click a line or block to seek the video). Wrong language labels can
+be changed per range. The result is saved with the project.
+
+- `pip install -r requirements.txt` (adds `faster-whisper`). The first run
+  downloads the model; set `WHISPER_MODEL` (`tiny`, `base`, `small` (default),
+  `medium`). `small` needs about 2 GB RAM on CPU.
+- Language is read from Whisper's per-chunk detection, cross-checked against
+  the writing system of the text. Languages sharing a script (e.g. Arabic/Urdu)
+  rely on Whisper alone, and a sentence that switches language mid-way gets one label.
+
+| Route | Purpose |
+| --- | --- |
+| `POST /api/projects/{id}/transcribe` | Start transcription (background). |
+| `GET /api/projects/{id}/analysis` | Status, segments and language ranges. |
+| `PUT /api/projects/{id}/analysis/ranges` | Relabel a range. |
+| `POST /api/projects/{id}/analysis/import` | Build the timeline from a dubbing `transcript.json`. |
+
+Player shortcuts (when no text field is focused): `Space`/`K` play-pause, `←`/`→`
+5 s, `J`/`L` 10 s, `<`/`>` speed, `M` mute, `F` fullscreen. On the language
+timeline: click or drag to scrub, mouse wheel to step 2 s (1 s with Shift).

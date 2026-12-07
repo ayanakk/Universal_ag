@@ -1,0 +1,257 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { api, type Analysis, type LangRange } from './api';
+
+type Props = {
+  projectId: string;
+  /** Current playback position of the project's video, in seconds. */
+  currentTime: number;
+  /** Fallback length until the analysis reports one. */
+  videoDuration: number | null;
+  onSeek: (seconds: number) => void;
+  langName: (code: string) => string;
+  langOptions: { code: string; name: string }[];
+  /** The video player, shown top-left of the stage. */
+  player: React.ReactNode;
+};
+
+const PALETTE = ['#2733de', '#1f8a5b', '#c0661a', '#8a2fb0', '#b0264f', '#0f7f8c', '#6b7a1c'];
+const UNKNOWN_COLOR = '#8b929b';
+
+const clock = (s: number) => {
+  const m = Math.floor(s / 60);
+  return `${m}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+};
+
+export default function LanguageTimeline({
+  projectId, currentTime, videoDuration, onSeek, langName, langOptions, player,
+}: Props) {
+  const [analysis, setAnalysis] = useState<Analysis | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const activeRef = useRef<HTMLDivElement>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setAnalysis(await api.getAnalysis(projectId));
+    } catch (e: any) {
+      setError(e.message);
+    }
+  }, [projectId]);
+
+  useEffect(() => { load(); }, [load]);
+
+  // Transcription runs in the background on the server; poll until it settles.
+  useEffect(() => {
+    if (analysis?.status !== 'running') return;
+    const t = setInterval(load, 2000);
+    return () => clearInterval(t);
+  }, [analysis?.status, load]);
+
+  const start = async () => {
+    setError(null);
+    setAnalysis({ status: 'running' });
+    try {
+      await api.transcribe(projectId);
+    } catch (e: any) {
+      setError(e.message);
+      load();
+    }
+  };
+
+  const relabel = async (range: LangRange, lang: string) => {
+    try {
+      setAnalysis(await api.editRanges(projectId, [{ id: range.id, lang }]));
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  // Keep the playing line in view without scrolling the whole page.
+  const activeId =
+    analysis?.status === 'done'
+      ? analysis.segments.find((s) => currentTime >= s.start_s && currentTime < s.end_s)?.id
+      : undefined;
+  useEffect(() => {
+    const list = listRef.current;
+    const el = activeRef.current;
+    if (!list || !el) return;
+    const top = el.offsetTop - list.offsetTop;
+    if (top < list.scrollTop || top + el.offsetHeight > list.scrollTop + list.clientHeight) {
+      list.scrollTo({ top: top - list.clientHeight / 3, behavior: 'smooth' });
+    }
+  }, [activeId]);
+
+  const running = analysis?.status === 'running';
+  const done = analysis?.status === 'done' ? analysis : null;
+  const duration = done?.duration || videoDuration || 0;
+
+  const langs = done ? Array.from(new Set(done.ranges.map((r) => r.lang))) : [];
+  const colorOf = (lang: string) =>
+    lang === 'und' ? UNKNOWN_COLOR : PALETTE[langs.indexOf(lang) % PALETTE.length];
+  const secondsOf = (lang: string) =>
+    done!.ranges.filter((r) => r.lang === lang).reduce((n, r) => n + (r.end - r.start), 0);
+  const label = (lang: string) => (lang === 'und' ? 'Unknown' : langName(lang));
+
+  // Click or drag on the bar to scrub; the mouse wheel over it steps through time.
+  const barRef = useRef<HTMLDivElement>(null);
+  const dragging = useRef(false);
+  const [hover, setHover] = useState<number | null>(null); // seconds under the pointer
+
+  const timeAt = (clientX: number) => {
+    const box = barRef.current!.getBoundingClientRect();
+    return Math.max(0, Math.min(1, (clientX - box.left) / box.width)) * duration;
+  };
+
+  const latest = useRef({ currentTime, duration, onSeek });
+  latest.current = { currentTime, duration, onSeek };
+  const hasBar = !!done && duration > 0;
+  useEffect(() => {
+    const el = barRef.current;
+    if (!el) return;
+    // Native listener: React's onWheel is passive and cannot stop the page scrolling.
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const { currentTime: now, duration: total, onSeek: seek } = latest.current;
+      const step = Math.sign(e.deltaY || e.deltaX) * (e.shiftKey ? 1 : 2);
+      seek(Math.max(0, Math.min(total, now + step)));
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [hasBar]);
+
+  const transcribeButton = (
+    <button type="button" className="go" onClick={start} disabled={running}
+      style={{ padding: '7px 14px' }}>
+      {running ? 'Transcribing…' : done ? 'Transcribe again' : 'Transcribe'}
+    </button>
+  );
+
+  return (
+    <div className="stage">
+      <div className="stage-main">
+        {player}
+
+        {done && duration > 0 && (
+          <div className="timeline">
+            {/* One block per language range, spanning the video's length. */}
+            <div
+              ref={barRef}
+              onPointerDown={(e) => {
+                dragging.current = true;
+                e.currentTarget.setPointerCapture(e.pointerId);
+                onSeek(timeAt(e.clientX));
+              }}
+              onPointerMove={(e) => {
+                setHover(timeAt(e.clientX));
+                if (dragging.current) onSeek(timeAt(e.clientX));
+              }}
+              onPointerUp={() => { dragging.current = false; }}
+              onPointerCancel={() => { dragging.current = false; }}
+              onPointerLeave={() => setHover(null)}
+              role="slider"
+              aria-label="Language timeline"
+              aria-valuemin={0}
+              aria-valuemax={Math.round(duration)}
+              aria-valuenow={Math.round(currentTime)}
+              className="timeline-bar"
+            >
+              {done.ranges.map((r) => (
+                <div
+                  key={r.id}
+                  title={`${label(r.lang)} · ${clock(r.start)}–${clock(r.end)}`}
+                  className="timeline-block"
+                  style={{
+                    left: `${(r.start / duration) * 100}%`,
+                    width: `${((r.end - r.start) / duration) * 100}%`,
+                    background: colorOf(r.lang),
+                  }}
+                />
+              ))}
+              <div className="timeline-head" style={{ left: `${Math.min(100, (currentTime / duration) * 100)}%` }} />
+              {hover !== null && (
+                <div className="timeline-hover" style={{ left: `${(hover / duration) * 100}%` }}>
+                  <span>{clock(hover)}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="timeline-legend">
+              {done.ranges.map((r) => (
+                <span key={r.id} className="readout timeline-range">
+                  <i style={{ background: colorOf(r.lang) }} />
+                  <button type="button" onClick={() => onSeek(r.start)}>
+                    {clock(r.start)}–{clock(r.end)}
+                  </button>
+                  <select
+                    value={r.lang}
+                    onChange={(e) => relabel(r, e.target.value)}
+                    aria-label={`Language of ${clock(r.start)}–${clock(r.end)}`}
+                  >
+                    {!langOptions.some((l) => l.code === r.lang) && (
+                      <option value={r.lang}>{label(r.lang)}</option>
+                    )}
+                    {langOptions.map((l) => (
+                      <option key={l.code} value={l.code}>{l.name}</option>
+                    ))}
+                  </select>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      <aside className="stage-side">
+        <div className="stage-side-inner">
+          <div className="stage-side-head">
+            <p className="row-label" style={{ margin: 0 }}>Transcript</p>
+            {done && langs.length > 0 && (
+              <span className="readout">
+                {langs.map((l) => `${label(l)} ${clock(secondsOf(l))}`).join(' · ')}
+              </span>
+            )}
+            <span style={{ marginLeft: 'auto' }}>{transcribeButton}</span>
+          </div>
+
+          {error && <p className="readout bad">{error}</p>}
+          {analysis?.status === 'failed' && <p className="readout bad">{analysis.error}</p>}
+          {running && (
+            <p className="readout">
+              Transcribing on this computer — free, but a long video can take a few minutes.
+              The first run also downloads the speech model.
+            </p>
+          )}
+          {(!analysis || analysis.status === 'none') && !error && (
+            <p className="readout">
+              Transcribe the audio to see which language is spoken when. This does not use ElevenLabs credits.
+            </p>
+          )}
+
+          {done && (
+            <div ref={listRef} className="stage-lines">
+              {done.segments.map((s) => {
+                const active = s.id === activeId;
+                return (
+                  <div
+                    key={s.id}
+                    ref={active ? activeRef : undefined}
+                    onClick={() => onSeek(s.start_s)}
+                    className="line"
+                    data-active={active}
+                    style={{ borderLeftColor: colorOf(s.lang ?? 'und') }}
+                  >
+                    <span className="readout">
+                      {clock(s.start_s)} · {label(s.lang ?? 'und')}
+                    </span>
+                    <span dir="auto">{s.source_text}</span>
+                  </div>
+                );
+              })}
+              {done.segments.length === 0 && <p className="readout">No speech was found in this video.</p>}
+            </div>
+          )}
+        </div>
+      </aside>
+    </div>
+  );
+}
