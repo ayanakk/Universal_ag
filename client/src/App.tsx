@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { api, type Project } from './api';
-import ProjectWorkspace, { COMMON_TARGETS, LANGUAGES, MAX_TARGETS } from './ProjectWorkspace';
+import ProjectWorkspace, { COMMON_TARGETS, LANGUAGES, MAX_TARGETS, SOURCE_LANGUAGES } from './ProjectWorkspace';
 
-const langName = (code: string) => LANGUAGES.find((l) => l.code === code)?.name ?? code;
+const langName = (code: string) => SOURCE_LANGUAGES.find((l) => l.code === code)?.name ?? code;
 
 function NewProjectForm({ onCreated, onCancel }: { onCreated: (p: Project) => void; onCancel?: () => void }) {
   const [name, setName] = useState('');
@@ -54,7 +54,7 @@ function NewProjectForm({ onCreated, onCancel }: { onCreated: (p: Project) => vo
             setSourceLang(e.target.value);
             setTargets((t) => t.filter((c) => c !== e.target.value));
           }}>
-          {LANGUAGES.map((l) => (
+          {SOURCE_LANGUAGES.map((l) => (
             <option key={l.code} value={l.code}>{l.name}</option>
           ))}
         </select>

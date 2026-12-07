@@ -552,7 +552,7 @@ button {
 }
 
 .field select option {
-  background: #181a1f;
+  background: var(--panel);
   color: var(--ink);
 }
 

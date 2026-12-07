@@ -180,11 +180,14 @@ export const COMMON_TARGETS = [
 /** Matches MAX_TARGET_LANGS in routes.py — every language is billed separately. */
 export const MAX_TARGETS = 8;
 
+/** Source choices: "auto" lets ElevenLabs detect the spoken language. */
+export const SOURCE_LANGUAGES = [{ code: 'auto', name: 'Auto-detect' }, ...LANGUAGES];
+
 /** Rough ElevenLabs dubbing rate, per minute, per language. */
 const CREDITS_PER_MIN_PER_LANG = 3000;
 
 const LANG_NAMES: Record<string, string> = Object.fromEntries(
-  LANGUAGES.map((l) => [l.code, l.name])
+  SOURCE_LANGUAGES.map((l) => [l.code, l.name])
 );
 
 const nameOf = (code: string) => LANG_NAMES[code] ?? code;
@@ -648,7 +651,7 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
                     onChange={(e) => setSourceLang(e.target.value)}
                     disabled={isProcessing}
                   >
-                    {LANGUAGES.map((l) => (
+                    {SOURCE_LANGUAGES.map((l) => (
                       <option key={l.code} value={l.code}>{l.name}</option>
                     ))}
                   </select>
