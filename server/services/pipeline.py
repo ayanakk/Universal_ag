@@ -17,6 +17,7 @@ from typing import Optional
 from server import db, paths
 from server.models import (
     AUTO_DETECT,
+    DubRange,
     Job,
     JobStatus,
     LanguageOutput,
@@ -34,7 +35,14 @@ from server.services.dubbing import (
     write_vtt,
 )
 from server.services.arabic import keep_arabic
-from server.services.ffmpeg_utils import get_video_duration, merge_video_with_audio, trim_video
+from server.services import ranges as rng
+from server.services.ffmpeg_utils import (
+    compose_dub_timeline,
+    cut_and_join,
+    get_video_duration,
+    merge_video_with_audio,
+    trim_video,
+)
 from server.services.ytdlp import download_video
 
 # In-memory job store
@@ -139,6 +147,7 @@ def create_job(
     subtitles: Optional[bool] = None,
     output_type: Optional[OutputType] = None,
     app_project_id: Optional[str] = None,
+    dub_ranges: Optional[list[DubRange]] = None,
 ) -> Job:
     # Preserve the caller's order but drop duplicates — dubbing the same
     # language twice would silently double the credit spend.
@@ -157,6 +166,7 @@ def create_job(
         output_type=output_type if output_type is not None else OutputType.VIDEO,
         outputs=[LanguageOutput(lang=l) for l in langs],
         app_project_id=app_project_id,
+        dub_ranges=dub_ranges or None,
     )
     _jobs[job_id] = job
     persist_job(job)
@@ -202,11 +212,16 @@ async def _run_language(
     work_dir: str,
     source_path: str,
     estimate_s: float,
+    ranges: Optional[list[rng.Range]] = None,
 ) -> None:
     """Wait out one language target, then fetch, subtitle and mux it.
 
     Raises nothing — failures are recorded on *out* so sibling languages in the
     same batch still finish.
+
+    ``source_path`` is the full video the output is built on. When ``ranges`` is
+    given, only those ranges were dubbed: the dubbed track is on the joined
+    clip's timeline, so it is mapped back onto the original one.
     """
     job_id = job.id
     lang_dir = os.path.join(work_dir, out.lang)
@@ -249,7 +264,13 @@ async def _run_language(
             segments = await get_target_transcript(job.project_id, out.language_id)
             # Arabic speech stays Arabic: keep its text in subtitles and
             # restore the original audio over the dub below.
-            arabic_ranges = keep_arabic(segments)
+            if ranges:
+                # Only the chosen ranges were dubbed; put their transcript
+                # times back on the original timeline.
+                segments = rng.remap_segments(segments, ranges)
+                arabic_ranges = []
+            else:
+                arabic_ranges = keep_arabic(segments)
             if arabic_ranges:
                 from server.services.ffmpeg_utils import restore_original_segments
 
@@ -315,6 +336,14 @@ async def _run_language(
 
         if _is_cancelled(job):
             return
+
+        if ranges:
+            # Original audio everywhere except the dubbed ranges.
+            print(f"[{job_id}] [{out.lang}] Placing dubbed audio back on the timeline...")
+            timeline = os.path.join(lang_dir, "dubbed_audio.timeline.wav")
+            async with _MERGE_LIMIT:
+                await compose_dub_timeline(audio_path, source_path, ranges, timeline)
+            audio_path = timeline
 
         if job.output_type == OutputType.AUDIO:
             # Audio-only mode: convert the dubbed WAV to MP3 and set it as output.
@@ -399,8 +428,34 @@ async def run_pipeline(job_id: str) -> None:
             print(f"[{job_id}] Trimming to {start}s - {end_label}...")
             source_path = await trim_video(source_path, work_dir, start, job.end_time)
 
+        # Dub only the chosen ranges: upload a short clip made of just those.
+        base_path = source_path  # the full video the output is built on
+        dub_ranges: Optional[list[rng.Range]] = None
+        if job.dub_ranges:
+            chosen = rng.clip_to_section(
+                [(r.start, r.end) for r in job.dub_ranges], job.start_time, job.end_time
+            )
+            try:
+                base_duration = await get_video_duration(base_path)
+            except Exception:
+                base_duration = None
+            dub_ranges = rng.usable(chosen, base_duration)
+            if not dub_ranges:
+                raise RuntimeError("None of the selected ranges falls inside the video")
+            _update(job, status=JobStatus.TRIMMING, progress=4)
+            print(
+                f"[{job_id}] Cutting {len(dub_ranges)} range(s), "
+                f"{rng.joined_duration(dub_ranges):.1f}s of {base_duration or 0:.1f}s"
+            )
+            source_path = await cut_and_join(
+                base_path, dub_ranges, os.path.join(work_dir, "ranges_source.mp4")
+            )
+            _update(
+                job, dub_ranges=[DubRange(start=s, end=e) for s, e in dub_ranges]
+            )
+
         # Save the actual source path for the merge step (survives review pause)
-        _update(job, merge_source_path=source_path)
+        _update(job, merge_source_path=base_path)
 
         if _is_cancelled(job):
             print(f"[{job_id}] Cancelled after trim")
@@ -513,7 +568,7 @@ async def run_pipeline(job_id: str) -> None:
         estimate_s = max((project.duration_sec or 60) * 3, 60)
         await asyncio.gather(
             *(
-                _run_language(job, out, work_dir, source_path, estimate_s)
+                _run_language(job, out, work_dir, base_path, estimate_s, dub_ranges)
                 for out in submitted
             )
         )

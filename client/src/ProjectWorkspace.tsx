@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import type { Project } from './api';
 import { api } from './api';
-import LanguageTimeline from './LanguageTimeline';
+import LanguageTimeline, { type Selection } from './LanguageTimeline';
 
 
 type TranscriptSegment = {
@@ -215,6 +215,7 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
   const [currentTime, setCurrentTime] = useState(0);
   const videoRef = useRef<HTMLVideoElement>(null);
   const playerRef = useRef<HTMLDivElement>(null);
+  const [selection, setSelection] = useState<Selection | null>(null);
   const [playing, setPlaying] = useState(false);
   const [rate, setRate] = useState(1);
   const [muted, setMuted] = useState(false);
@@ -598,8 +599,11 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
 
   // Rough spend preview. Only shown when we know the duration being dubbed —
   // a URL source with no explicit range gives us nothing to multiply.
-  const billedSeconds =
-    sectionLength !== null ? sectionLength : useSection ? null : duration;
+  // Ticked language ranges (a partial selection) are all that is sent.
+  const partial = selection !== null && !selection.all;
+  const billedSeconds = partial
+    ? useSection ? null : selection!.seconds
+    : sectionLength !== null ? sectionLength : useSection ? null : duration;
   const creditEstimate =
     billedSeconds && targetLangs.length > 0
       ? Math.round(
@@ -677,6 +681,7 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
             currentTime={currentTime}
             videoDuration={duration}
             onSeek={seekTo}
+            onSelection={setSelection}
             langName={nameOf}
             langOptions={SOURCE_LANGUAGES.filter((l) => l.code !== 'auto')}
             player={
@@ -972,7 +977,7 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
                       type="button"
                       className="go"
                       onClick={handleConvert}
-                      disabled={!!sectionError || targetLangs.length === 0}
+                      disabled={!!sectionError || targetLangs.length === 0 || selection?.count === 0}
                     >
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                         <polyline points="16 3 21 3 21 8" />
@@ -985,6 +990,12 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
                         ? `Dub to ${nameOf(targetLangs[0])}`
                         : `Dub to ${targetLangs.length} languages`}
                     </button>
+                  )}
+
+                  {status === 'idle' && partial && selection!.count > 0 && (
+                    <p className="readout" style={{ marginTop: '8px' }}>
+                      Only the ticked parts are dubbed. The rest keeps its original audio.
+                    </p>
                   )}
 
                   {isProcessing && (

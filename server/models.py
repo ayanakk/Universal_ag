@@ -109,6 +109,14 @@ class LanguageOutput(BaseModel):
     error: Optional[str] = None
 
 
+class DubRange(BaseModel):
+    """A stretch of the source video to dub, in seconds on its own timeline."""
+
+    start: float
+    end: float
+    lang: Optional[str] = None
+
+
 class Job(BaseModel):
     """Represents a single video-translation job."""
 
@@ -121,6 +129,8 @@ class Job(BaseModel):
     start_time: Optional[float] = None
     end_time: Optional[float] = None
     source_url: Optional[str] = None
+    # When set, only these ranges are dubbed; the rest keeps its original audio.
+    dub_ranges: Optional[list[DubRange]] = None
     # Subtitle files come free with the dubbing transcript, so they are written
     # unless the caller says they are not wanted.
     subtitles: bool = True

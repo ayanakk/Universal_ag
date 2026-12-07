@@ -1431,3 +1431,31 @@ button:disabled {
     min-height: 320px;
   }
 }
+
+/* Choosing what to dub. */
+.dub-pick {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+  margin-top: 10px;
+}
+
+.dub-pick .dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  margin-right: 6px;
+}
+
+.dub-pick em {
+  font-style: normal;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-mute);
+}
+
+.timeline-range input[type='checkbox'] {
+  margin: 0;
+}

@@ -178,3 +178,85 @@ async def extract_audio_wav(video_path: str, output_path: str) -> str:
         context="Extract audio",
     )
     return output_path
+
+
+async def cut_and_join(
+    video_path: str,
+    ranges: list[tuple[float, float]],
+    output_path: str,
+) -> str:
+    """Cut each (start, end) range out of the video and join them end to end.
+
+    This short clip is what gets uploaded for dubbing, so only the chosen
+    seconds are transcribed and billed. Re-encoded for frame-accurate cuts.
+    """
+    parts, labels = [], []
+    for i, (s, e) in enumerate(ranges):
+        parts.append(f"[0:v]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS[v{i}]")
+        parts.append(f"[0:a]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS[a{i}]")
+        labels.append(f"[v{i}][a{i}]")
+    parts.append("".join(labels) + f"concat=n={len(ranges)}:v=1:a=1[v][a]")
+    await _run(
+        [
+            "ffmpeg", "-y", "-i", video_path,
+            "-filter_complex", ";".join(parts),
+            "-map", "[v]", "-map", "[a]",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+            "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart",
+            output_path,
+        ],
+        context="CutRanges",
+    )
+    return output_path
+
+
+async def compose_dub_timeline(
+    dubbed_audio: str,
+    original_media: str,
+    ranges: list[tuple[float, float]],
+    output_path: str,
+    fade: float = 0.08,
+) -> str:
+    """Rebuild a full-length audio track: original sound everywhere, except in
+    each range, where the matching piece of the dubbed track plays instead.
+
+    ``dubbed_audio`` is on the joined clip's timeline (ranges back to back);
+    each piece is cut from there and placed at its original timestamp. Pieces
+    get a short fade in and out so a join never clicks. The output is as long
+    as the original media's audio.
+    """
+    mute = "+".join(f"between(t,{s:.3f},{e:.3f})" for s, e in ranges)
+    parts = [
+        "[0:a]aresample=44100,aformat=channel_layouts=stereo,"
+        f"volume=0:enable='{mute}'[o]"
+    ]
+    labels = ["[o]"]
+    pos = 0.0
+    for i, (s, e) in enumerate(ranges):
+        length = e - s
+        f = min(fade, length / 4)
+        ms = int(s * 1000)
+        parts.append(
+            f"[1:a]atrim={pos:.3f}:{pos + length:.3f},asetpts=PTS-STARTPTS,"
+            "aresample=44100,aformat=channel_layouts=stereo,"
+            f"afade=t=in:d={f:.3f},afade=t=out:st={length - f:.3f}:d={f:.3f},"
+            f"adelay={ms}|{ms}[d{i}]"
+        )
+        labels.append(f"[d{i}]")
+        pos += length
+    parts.append(
+        "".join(labels) + f"amix=inputs={len(labels)}:normalize=0:duration=first[a]"
+    )
+    await _run(
+        [
+            "ffmpeg", "-y",
+            "-i", original_media,
+            "-i", dubbed_audio,
+            "-filter_complex", ";".join(parts),
+            "-map", "[a]",
+            output_path,
+        ],
+        context="ComposeTimeline",
+    )
+    return output_path

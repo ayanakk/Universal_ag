@@ -255,3 +255,17 @@ be changed per range. The result is saved with the project.
 Player shortcuts (when no text field is focused): `Space`/`K` play-pause, `←`/`→`
 5 s, `J`/`L` 10 s, `<`/`>` speed, `M` mute, `F` fullscreen. On the language
 timeline: click or drag to scrub, mouse wheel to step 2 s (1 s with Shift).
+
+## Dubbing only some languages
+
+After Transcribe, tick which languages (or individual ranges) to dub under the
+timeline. Unticked parts keep their original audio and are **never sent to
+ElevenLabs**, so they cost nothing. With everything ticked the whole video is
+dubbed as before.
+
+How it works: the ticked ranges are cut out and joined into one short clip,
+which is dubbed; the dubbed audio is then placed back at each range's original
+timestamps over the original audio (80 ms fades at the joins), and subtitle
+times are mapped back to the original timeline. Range edges sit in the middle
+of the pauses between segments, so cuts land in silence. If a time range
+("Dub part of video") is also set, the ticked ranges are clipped to it.

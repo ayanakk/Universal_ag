@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from server import db, paths
 from server.models import (
     ConvertResponse,
+    DubRange,
     OutputType,
     ProjectCreate,
     ProjectResponse,
@@ -197,6 +198,22 @@ async def stream_video(project_id: str):
     return FileResponse(project["video_path"], filename=project["video_filename"])
 
 
+def _selected_ranges(analysis: Optional[dict]) -> Optional[list[DubRange]]:
+    """The ranges ticked for dubbing, or None to dub the whole video.
+
+    None when there is no transcript, or when every range is ticked (then the
+    whole video is dubbed exactly as before). An empty list means the user
+    unticked everything.
+    """
+    if not analysis or analysis.get("status") != "done" or not analysis.get("ranges"):
+        return None
+    ranges = analysis["ranges"]
+    chosen = [r for r in ranges if r.get("selected", True)]
+    if len(chosen) == len(ranges):
+        return None
+    return [DubRange(start=r["start"], end=r["end"], lang=r.get("lang")) for r in chosen]
+
+
 @router.post("/{project_id}/convert", response_model=ConvertResponse)
 async def convert_project(project_id: str, background_tasks: BackgroundTasks):
     """Start dubbing the project's saved video with the project's settings."""
@@ -208,10 +225,15 @@ async def convert_project(project_id: str, background_tasks: BackgroundTasks):
     if _job_is_active(project["last_job_id"]):
         return _error(409, "A dubbing job is already running for this project")
 
+    dub_ranges = _selected_ranges(project["analysis"])
+    if dub_ranges == []:
+        return _error(400, "Tick at least one language range to dub")
+
     job_id = str(uuid.uuid4())
     job = create_job(
         job_id,
         project["video_path"],
+        dub_ranges=dub_ranges,
         source_lang=project["source_lang"],
         target_langs=project["target_langs"],
         start_time=project["start_time"],

@@ -12,6 +12,15 @@ type Props = {
   langOptions: { code: string; name: string }[];
   /** The video player, shown top-left of the stage. */
   player: React.ReactNode;
+  /** Reports what is ticked for dubbing (null until there is a transcript). */
+  onSelection?: (s: Selection | null) => void;
+};
+
+export type Selection = {
+  seconds: number; // ticked seconds
+  count: number; // ticked ranges
+  total: number; // all ranges
+  all: boolean; // everything ticked: the whole video is dubbed as before
 };
 
 const PALETTE = ['#2733de', '#1f8a5b', '#c0661a', '#8a2fb0', '#b0264f', '#0f7f8c', '#6b7a1c'];
@@ -23,7 +32,7 @@ const clock = (s: number) => {
 };
 
 export default function LanguageTimeline({
-  projectId, currentTime, videoDuration, onSeek, langName, langOptions, player,
+  projectId, currentTime, videoDuration, onSeek, langName, langOptions, player, onSelection,
 }: Props) {
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -65,6 +74,39 @@ export default function LanguageTimeline({
       setError(e.message);
     }
   };
+
+  const tick = async (ids: string[], selected: boolean) => {
+    if (analysis?.status !== 'done' || ids.length === 0) return;
+    const prev = analysis;
+    // Optimistic: the UI flips at once, and rolls back if the save fails.
+    setAnalysis({
+      ...analysis,
+      ranges: analysis.ranges.map((r) => (ids.includes(r.id) ? { ...r, selected } : r)),
+    });
+    try {
+      setAnalysis(await api.editRanges(projectId, ids.map((id) => ({ id, selected }))));
+    } catch (e: any) {
+      setAnalysis(prev);
+      setError(e.message);
+    }
+  };
+
+  const selection: Selection | null =
+    analysis?.status === 'done'
+      ? {
+          seconds: analysis.ranges.filter((r) => r.selected).reduce((n, r) => n + (r.end - r.start), 0),
+          count: analysis.ranges.filter((r) => r.selected).length,
+          total: analysis.ranges.length,
+          all: analysis.ranges.every((r) => r.selected),
+        }
+      : null;
+  const selKey = selection ? `${selection.seconds.toFixed(3)}|${selection.count}|${selection.total}` : '';
+  const reportRef = useRef(onSelection);
+  reportRef.current = onSelection;
+  useEffect(() => {
+    reportRef.current?.(selection);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selKey]);
 
   // Keep the playing line in view without scrolling the whole page.
   const activeId =
@@ -164,6 +206,7 @@ export default function LanguageTimeline({
                     left: `${(r.start / duration) * 100}%`,
                     width: `${((r.end - r.start) / duration) * 100}%`,
                     background: colorOf(r.lang),
+                    opacity: r.selected ? 0.85 : 0.18,
                   }}
                 />
               ))}
@@ -175,9 +218,41 @@ export default function LanguageTimeline({
               )}
             </div>
 
+            <div className="dub-pick">
+              <span className="row-label" style={{ margin: 0 }}>Dub</span>
+              {langs.map((l) => {
+                const ids = done.ranges.filter((r) => r.lang === l).map((r) => r.id);
+                const on = done.ranges.filter((r) => r.lang === l).every((r) => r.selected);
+                return (
+                  <label key={l} className="check">
+                    <input type="checkbox" checked={on} onChange={(e) => tick(ids, e.target.checked)} />
+                    <span>
+                      <i className="dot" style={{ background: colorOf(l) }} />
+                      {label(l)} <em>{clock(secondsOf(l))}</em>
+                    </span>
+                  </label>
+                );
+              })}
+              {selection && (
+                <span className="readout" style={{ marginLeft: 'auto' }}>
+                  {selection.count === 0
+                    ? 'Nothing ticked — tick a language to dub'
+                    : selection.all
+                      ? 'Dubbing the whole video'
+                      : `Dubbing ${clock(selection.seconds)} of ${clock(duration)} — only this is sent to ElevenLabs`}
+                </span>
+              )}
+            </div>
+
             <div className="timeline-legend">
               {done.ranges.map((r) => (
                 <span key={r.id} className="readout timeline-range">
+                  <input
+                    type="checkbox"
+                    checked={r.selected}
+                    onChange={(e) => tick([r.id], e.target.checked)}
+                    aria-label={`Dub ${clock(r.start)}–${clock(r.end)}`}
+                  />
                   <i style={{ background: colorOf(r.lang) }} />
                   <button type="button" onClick={() => onSeek(r.start)}>
                     {clock(r.start)}–{clock(r.end)}
