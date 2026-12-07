@@ -1,0 +1,20 @@
+{
+  "name": "video-translator",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev:server": "venv\\Scripts\\python -m uvicorn server.main:app --reload --reload-dir server --port 3001 --loop server.loop:proactor_loop",
+    "dev:client": "vite --config client/vite.config.ts",
+    "dev": "concurrently \"npm run dev:server\" \"npm run dev:client\""
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.5",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.1",
+    "concurrently": "^9.0.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "typescript": "^5.5.4",
+    "vite": "^5.4.3"
+  }
+}

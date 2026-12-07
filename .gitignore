@@ -1,0 +1,20 @@
+# Secrets
+.env
+
+# Python
+venv/
+__pycache__/
+*.py[cod]
+
+# Node / Frontend build
+node_modules/
+client/dist/
+
+# User media & generated job outputs
+uploads/
+output/
+
+# OS / Archive clutter
+__MACOSX/
+.DS_Store
+Thumbs.db

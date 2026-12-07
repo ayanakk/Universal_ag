@@ -1,0 +1,203 @@
+# Setup
+
+How to get this project running on a fresh machine.
+
+Video Translator takes a Malayalam video (from a local file upload or a video URL like YouTube, Instagram, Facebook, etc.), dubs it into English with each speaker's own voice preserved, and gives you back the video with the new audio.
+
+All of the transcription, translation, and voice cloning happens in one ElevenLabs `dubbing_v2` job. Python with `yt-dlp` handles downloading from URLs, and `ffmpeg` handles trimming and the final merge.
+
+**Quick version** — for someone who just wants the commands:
+
+```bash
+# Install Python 3.12, Node.js, and ffmpeg first (see Section 1)
+git clone <repo-url> && cd video-translator
+
+# 1. Install frontend dependencies
+npm install
+
+# 2. Set up Python virtual environment & backend dependencies
+python3.12 -m venv venv     # name the version — bare `python3` is 3.9 on macOS
+source venv/bin/activate    # On Windows: venv\Scripts\activate
+pip install -r requirements.txt
+
+# 3. Configure environment variables
+cp .env.example .env        # Then put your ElevenLabs API key in .env
+
+# 4. Start both server (FastAPI on :3001) and frontend (Vite on :5173)
+npm run dev                 # Open http://localhost:5173
+```
+
+---
+
+## 1. Prerequisites
+
+You need the following installed on your system:
+
+| Software | Minimum Version | Why it is needed |
+| --- | --- | --- |
+| **Python** | 3.12 (3.10+ works) | Runs the FastAPI backend, `yt-dlp`, and pipeline orchestrator. |
+| **Node.js** | 18+ (tested on 20+) | Runs the React/Vite frontend dev server and bundler. |
+| **npm** | 9+ (ships with Node) | Installs frontend dependencies. |
+| **ffmpeg** (with **ffprobe**) | Recent build | Trims selected sections, muxes dubbed audio, and probes media metadata. |
+
+### Python 3.12
+
+Check your version:
+```bash
+python3.12 --version
+```
+
+macOS ships a system Python 3.9 as `python3`, and `yt-dlp` has already dropped
+support for it. Build the venv with the versioned binary (`python3.12 -m venv`)
+so it does not silently land on 3.9 — then `venv/bin/python -V` to confirm.
+
+### Node.js & npm
+
+Download from <https://nodejs.org> or use your OS package manager / `nvm`:
+```bash
+node -v
+npm -v
+```
+
+### ffmpeg & ffprobe
+
+| Platform | Installation Command |
+| --- | --- |
+| macOS | `brew install ffmpeg` |
+| Debian / Ubuntu | `sudo apt update && sudo apt install ffmpeg` |
+| Fedora | `sudo dnf install ffmpeg` |
+| Windows | `winget install Gyan.FFmpeg` |
+
+Verify both binaries are on your system `PATH`:
+```bash
+ffmpeg -version
+ffprobe -version
+```
+
+### ElevenLabs API Key
+
+1. **Plan requirements**: Must support Dubbing (Creator tier or higher).
+2. **Key permissions**: In the ElevenLabs dashboard, open your API key settings and enable **Dubbing** permissions (read and write).
+
+---
+
+## 2. Installation & Setup
+
+### Step 1: Install Frontend Dependencies
+
+```bash
+npm install
+```
+
+This installs React, Vite, TypeScript, and related build tools into `node_modules/`.
+
+### Step 2: Set Up Python Virtual Environment
+
+```bash
+python3.12 -m venv venv
+source venv/bin/activate    # On Windows: venv\Scripts\activate
+pip install -r requirements.txt
+venv/bin/python -V          # expect: Python 3.12.x
+```
+
+#### Python Dependencies (`requirements.txt`)
+- `fastapi` — Async web framework for backend endpoints
+- `uvicorn[standard]` — ASGI web server
+- `python-multipart` — Handling multipart file uploads
+- `httpx` — Async HTTP client for ElevenLabs API calls
+- `python-dotenv` — Loads `.env` file into environment
+- `yt-dlp` — Downloads video/audio from YouTube, Instagram, Facebook, X, etc.
+- `pydantic` — Data validation and models
+
+### Step 3: Configure `.env`
+
+Copy `.env.example` to `.env`:
+```bash
+cp .env.example .env
+```
+
+Edit `.env`:
+```env
+ELEVENLABS_API_KEY=sk_your_real_key_here
+PORT=3001
+```
+
+*Note: `PORT=3001` is used by FastAPI and matched by Vite's development proxy in `client/vite.config.ts`.*
+
+---
+
+## 3. Running the Application
+
+### Development Mode
+
+Run both the Python FastAPI server and Vite frontend concurrently:
+
+```bash
+npm run dev
+```
+
+- **Backend (FastAPI)**: Running on `http://localhost:3001`
+- **Frontend (React/Vite)**: Running on `http://localhost:5173` ← Open this URL in your browser
+
+Alternatively, you can run either server or client independently:
+
+```bash
+# Server only (FastAPI via uvicorn)
+npm run dev:server
+
+# Client only (Vite dev server)
+npm run dev:client
+```
+
+---
+
+## 4. Verification & Testing
+
+### Test Server Health
+
+Check if the FastAPI backend is running:
+```bash
+curl http://localhost:3001/api/status/none
+# Returns: {"error":"Job not found"}
+```
+
+### Check ElevenLabs Subscription Balance
+
+You can run this quick Python one-liner to verify your key and check remaining quota:
+```bash
+python3 -c "import os, dotenv, httpx; dotenv.load_dotenv(); r=httpx.get('https://api.elevenlabs.io/v1/user/subscription', headers={'xi-api-key': os.getenv('ELEVENLABS_API_KEY')}).json(); print(r.get('tier'), f\"{r.get('character_count')}/{r.get('character_limit')}\")"
+```
+
+---
+
+## 5. API Reference
+
+| Endpoint | Method | Format | Description |
+| --- | --- | --- | --- |
+| `/api/convert` | `POST` | `multipart/form-data` | Upload video file. Form fields: `video`, `startTime`, `endTime`, `sourceLang`, `targetLang`. |
+| `/api/convert-url` | `POST` | `application/json` | Download & dub from URL. JSON body: `{ "url": "...", "start_time": 0, "end_time": 60, "source_lang": "ml", "target_lang": "en" }`. |
+| `/api/status/{job_id}` | `GET` | — | Poll status and progress of a job. |
+| `/api/download/{job_id}` | `GET` | — | Download the dubbed video (`translated_video.mp4`). |
+
+---
+
+## 6. Output File Structure
+
+Per-job outputs land in `output/<job_id>/`:
+
+| File | Description |
+| --- | --- |
+| `translated_video.mp4` | Final dubbed video |
+| `dubbed_audio.wav` | Lossless dubbed audio track from ElevenLabs |
+| `transcript.srt` | English subtitle file |
+| `transcript.json` | Subtitle segments with timestamps & speaker IDs |
+| `trimmed_source.mp4` | Trimmed segment (if section selection was specified) |
+| `url_source.mp4` | Downloaded source video (if URL mode was used) |
+
+---
+
+## Troubleshooting
+
+- **`ffmpeg` command not found**: Ensure ffmpeg is installed and added to system `PATH`.
+- **`401 missing permission dubbing_read`**: Ensure your ElevenLabs API key has **Dubbing** permissions enabled in key settings.
+- **Port 3001 in use**: Stop any background process using port 3001 (`lsof -nP -iTCP:3001 -sTCP:LISTEN` on macOS/Linux).
