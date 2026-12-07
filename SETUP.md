@@ -386,3 +386,55 @@ before paying for everything. `POST /api/projects/{id}/convert` with `{"sample_s
 
 Suggested first check on the other machine: choose v1, no watermark, press Test dub on a
 Malayalam clip, and compare against the same test dub on v2.
+
+## Dubbing model: Translate + voice clone (the cheapest)
+
+A third **Dubbing model**. Instead of sending the video to ElevenLabs Dubbing (billed per video minute),
+the app does the steps itself and only pays for the words spoken:
+
+1. Takes the transcript lines inside the ticked parts (the transcript must have **text**: use "Write the
+   words" with ElevenLabs Scribe or Whisper medium; Whisper small is not good enough for Malayalam).
+2. Translates each line with **Google Cloud Translation** (set `GOOGLE_TRANSLATE_API_KEY` in `.env`; about
+   $20 per million characters, the first 500,000 a month are free).
+3. Shows the approval box with the real character count and dollars.
+4. Clones the speaker's voice once (ElevenLabs instant voice cloning, from up to ~2 minutes of the clearest
+   speech anywhere in the video) and speaks every translated line with text-to-speech (`eleven_v3` for
+   Malayalam, `eleven_multilingual_v2` otherwise, or Flash at half price where it supports the language).
+5. Places each line at its original start time. A line longer than its slot is sped up (up to 1.35x),
+   then allowed to run into the following pause; it is never cut. The original audio is silenced only
+   inside the ticked parts (no background sound there, one voice for every speaker); unticked parts keep it.
+6. Subtitles come free from the transcript and the translation. The cloned voice is deleted at the end
+   (also when the job fails or is cancelled).
+
+Cost: about $0.08 per 1,000 spoken characters ($0.04 on Flash), roughly $0.07 per minute of speech
+(900 characters a minute) against $0.33-$0.50 (v1) or $2.20 (v2). The estimate before translating is a
+guess; the approval box has the real number. A consent tick ("I have the right to clone this voice") is required.
+
+**Not yet verified against the real services (needs keys and credits):**
+- the cloning (`POST /v1/voices/add`) and speech (`POST /v1/text-to-speech/{voice}`) calls follow the docs but
+  have only been run against mocks; check which ElevenLabs plan allows instant cloning, its sample limits,
+  and that voices are deleted;
+- Malayalam speech from `eleven_v3`, and how close the cross-language voice sounds to the speaker;
+- timing: how natural the placement sounds with the 1.35x speed-up limit; Malayalam to English text is
+  often longer, so check long lines overlapping the next one;
+- Google Translate quality for Malayalam.
+
+First check: **Test dub** (first 30 s, into the first language), compare with v1/v2 on the same 30 s.
+
+## Steps and Export (every dubbing model)
+
+Dubbing is saved on the project in steps, so you can go back without starting over:
+
+1. **Translate** (voice clone method only, press "Translate to ..."): the ticked transcript lines are translated and
+   shown on the **Dub timeline** under the player. Edit any line's text. Costs only the Google fraction of a cent.
+   If the transcript or ticked parts change later, the timeline says so and "Translate" again re-translates only
+   the changed lines (your edited texts are kept).
+2. **Dub** (the "Dub N lines" button, or "Dub to ..." for v1/v2): asks for approval, then speaks the lines
+   (voice clone method) or runs the ElevenLabs dub (v1/v2). Nothing is put into the video yet. A line you edit
+   afterwards can be **regenerated alone**, paying only for its characters. The cloned voice is deleted after every run.
+3. **Preview** the dub on the video above, then **Export** (video .mp4 or audio .mp3, with optional .srt/.vtt).
+   Export spends no credits; it checks the file (audio present, same length as the video) before offering it.
+
+A line that is still longer than its gap at the 1.35x speed limit is marked "too long": shorten its text and regenerate.
+Old finished jobs can still be downloaded through the previous `/api/download/...` endpoints.
+Not verified against the real services: same list as above (cloning, Malayalam v3 speech, timing).

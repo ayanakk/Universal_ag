@@ -270,3 +270,112 @@ async def compose_dub_timeline(
         context="ComposeTimeline",
     )
     return output_path
+
+
+async def audio_duration(path: str) -> float:
+    """Length in seconds of an audio (or video) file."""
+    return await get_video_duration(path)
+
+
+async def speed_up(input_path: str, output_path: str, factor: float) -> str:
+    """Play audio ``factor`` times faster without changing its pitch (factor 1-2)."""
+    await _run(
+        ["ffmpeg", "-y", "-i", input_path, "-filter:a", f"atempo={factor:.4f}", output_path],
+        context="SpeedUp",
+    )
+    return output_path
+
+
+async def cut_audio_sample(
+    media_path: str, pieces: list[tuple[float, float]], output_path: str
+) -> str:
+    """Join the given (start, end) stretches of a file's audio into one mono 44.1 kHz WAV.
+
+    Used to build the sample a voice is cloned from.
+    """
+    parts = [
+        f"[0:a]atrim={s:.3f}:{e:.3f},asetpts=PTS-STARTPTS[p{i}]" for i, (s, e) in enumerate(pieces)
+    ]
+    joined = "".join(f"[p{i}]" for i in range(len(pieces)))
+    parts.append(f"{joined}concat=n={len(pieces)}:v=0:a=1,aresample=44100,aformat=channel_layouts=mono[a]")
+    await _run(
+        ["ffmpeg", "-y", "-i", media_path, "-filter_complex", ";".join(parts), "-map", "[a]", output_path],
+        context="CutSample",
+    )
+    return output_path
+
+
+async def place_clips(
+    original_media: str,
+    clips: list[tuple[float, str]],
+    mute_ranges: list[tuple[float, float]],
+    output_path: str,
+    fade: float = 0.05,
+) -> str:
+    """Build a full-length audio track: the original everywhere except inside
+    ``mute_ranges``, with each spoken clip placed at its start time.
+
+    ``clips`` are ``(start_seconds, audio_file)``. A clip may run past the end of
+    its range into the following pause; it is never cut. Output length is the
+    original's.
+    """
+    filters = []
+    if mute_ranges:
+        mute = "+".join(f"between(t,{s:.3f},{e:.3f})" for s, e in mute_ranges)
+        vol = f",volume=0:enable='{mute}'"
+    else:
+        vol = ""
+    filters.append(f"[0:a]aresample=44100,aformat=channel_layouts=stereo{vol}[o]")
+    labels = ["[o]"]
+    for i, (start, _path) in enumerate(clips):
+        ms = int(start * 1000)
+        filters.append(
+            f"[{i + 1}:a]aresample=44100,aformat=channel_layouts=stereo,"
+            f"afade=t=in:d={fade:.3f},adelay={ms}|{ms}[c{i}]"
+        )
+        labels.append(f"[c{i}]")
+    filters.append("".join(labels) + f"amix=inputs={len(labels)}:normalize=0:duration=first[a]")
+    cmd = ["ffmpeg", "-y", "-i", original_media]
+    for _s, path in clips:
+        cmd += ["-i", path]
+    cmd += ["-filter_complex", ";".join(filters), "-map", "[a]", output_path]
+    await _run(cmd, context="PlaceClips")
+    return output_path
+
+
+async def fit_clip(input_path: str, output_path: str, tempo: float, final_s: float) -> str:
+    """A spoken line as a 44.1 kHz WAV: sped up by ``tempo`` (1 = unchanged), loudness-matched
+    and with a short fade out so a cut never clicks. ``final_s`` is its length afterwards."""
+    chain = []
+    if tempo > 1.0:
+        chain.append(f"atempo={tempo:.4f}")
+    chain += [
+        "loudnorm=I=-18:LRA=11:TP=-2",
+        "aresample=44100",
+        f"afade=t=out:st={max(0.0, final_s - 0.06):.3f}:d=0.05",
+    ]
+    await _run(
+        ["ffmpeg", "-y", "-i", input_path, "-filter:a", ",".join(chain), "-ar", "44100",
+         "-c:a", "pcm_s16le", output_path],
+        context="FitClip",
+    )
+    return output_path
+
+
+async def verify_output(path: str, expect_s: float, video: bool, tolerance: float = 0.6) -> None:
+    """Raise unless ``path`` has an audio stream (and video, if asked) of about ``expect_s`` seconds."""
+    import json as _json
+
+    out = await _run(
+        ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", "-show_format", path],
+        context="Verify",
+    )
+    info = _json.loads(out)
+    kinds = {st.get("codec_type") for st in info.get("streams", [])}
+    if "audio" not in kinds:
+        raise RuntimeError("The exported file has no audio track")
+    if video and "video" not in kinds:
+        raise RuntimeError("The exported file has no video track")
+    got = float(info.get("format", {}).get("duration") or 0)
+    if abs(got - expect_s) > tolerance:
+        raise RuntimeError(f"The exported file is {got:.1f}s long but the video is {expect_s:.1f}s")

@@ -24,6 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from server import db
+from server.dub_routes import router as dub_router
 from server.project_routes import router as project_router
 from server.routes import router
 
@@ -44,6 +45,7 @@ app.add_middleware(
 # Mount API routes
 app.include_router(router)
 app.include_router(project_router)
+app.include_router(dub_router)
 
 # Serve the built frontend in production
 client_dist = os.path.join(os.path.dirname(__file__), "..", "client", "dist")

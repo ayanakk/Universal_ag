@@ -196,8 +196,8 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("UNIVERSAL_AG_PROJECTS_DIR", str(tmp_path / "projects2"))
     import server.paths, server.db
     importlib.reload(server.paths); importlib.reload(server.db)
-    import server.services.pipeline, server.routes, server.project_routes, server.main
-    for m in (server.services.pipeline, server.routes, server.project_routes, server.main):
+    import server.services.dubsteps, server.services.pipeline, server.routes, server.project_routes, server.dub_routes, server.main
+    for m in (server.services.dubsteps, server.services.pipeline, server.routes, server.project_routes, server.dub_routes, server.main):
         importlib.reload(m)
     from fastapi.testclient import TestClient
     return TestClient(server.main.app), server.project_routes

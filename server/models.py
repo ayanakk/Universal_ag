@@ -31,6 +31,7 @@ class JobStatus(str, Enum):
     AWAITING_APPROVAL = "awaiting_approval"
     SUBMITTING = "submitting"
     TRANSCRIBING = "transcribing"
+    TRANSLATING = "translating"
     DUBBING = "dubbing"
     DOWNLOADING = "downloading"
     MERGING = "merging"
@@ -138,8 +139,19 @@ class Job(BaseModel):
     # unless the caller says they are not wanted.
     # "v2": the project API (voice cloning, best quality). "v1": the older single-call
     # API, about 4-7x cheaper per minute; one upload per language.
+    # "tts": translate the transcript and speak it in a cloned voice (billed per character).
     dubbing_model: str = "v2"
     watermark: bool = False  # v1 only: a watermark makes it cheaper
+    # tts only: the transcript lines to speak (inside the ticked ranges) and the
+    # text-to-speech model choice ("auto", "flash" or "v3").
+    tts_model: str = "auto"
+    # "full": a normal dubbing run. "speak": only speak the saved translated lines (voice-clone dub step).
+    step: str = "full"
+    # Keep the dubbed track on the project and stop before the video mux (Export does that).
+    hold_export: bool = False
+    line_ids: Optional[list[str]] = None  # speak only these lines (regenerate)
+    auto_approve: bool = False  # skip the approval pause (one-line regenerate)
+    characters: Optional[int] = None  # translated characters to be spoken (the tts estimate)
     subtitles: bool = True
     # Whether to produce a full dubbed video or just the translated audio track.
     output_type: OutputType = OutputType.VIDEO
@@ -226,6 +238,7 @@ class JobStatusResponse(BaseModel):
     total_count: int = 0
     estimated_credits: Optional[int] = None
     estimated_usd: Optional[float] = None
+    characters: Optional[int] = None
     dubbing_model: str = "v2"
     credits_remaining: Optional[int] = None
 
@@ -248,6 +261,8 @@ class ProjectCreate(BaseModel):
     spoken_langs: list[str] = []
     dubbing_model: str = "v2"
     v1_watermark: bool = False
+    tts_model: str = "auto"
+    voice_consent: bool = False
 
 
 class ProjectUpdate(BaseModel):
@@ -265,6 +280,8 @@ class ProjectUpdate(BaseModel):
     spoken_langs: Optional[list[str]] = None
     dubbing_model: Optional[str] = None
     v1_watermark: Optional[bool] = None
+    tts_model: Optional[str] = None
+    voice_consent: Optional[bool] = None
 
 
 class ProjectResponse(BaseModel):
@@ -276,6 +293,8 @@ class ProjectResponse(BaseModel):
     spoken_langs: list[str] = []
     dubbing_model: str = "v2"
     v1_watermark: bool = False
+    tts_model: str = "auto"
+    voice_consent: bool = False
     subtitles: bool
     output_type: str
     start_time: Optional[float] = None

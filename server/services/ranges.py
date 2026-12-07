@@ -134,3 +134,20 @@ def speech_parts(
             pieces.append((s, e))
     padded = [(max(start, s - pad), min(end, e + pad)) for s, e in pieces]
     return merge_adjacent(padded)
+
+
+def punch_out(ranges: Iterable[Range], holes: Iterable[Range]) -> list[Range]:
+    """``ranges`` with the ``holes`` removed (what is left of each range around them)."""
+    out = list(merge_adjacent(ranges))
+    for hs, he in sorted(holes):
+        nxt: list[Range] = []
+        for s, e in out:
+            if he <= s or hs >= e:
+                nxt.append((s, e))
+                continue
+            if hs > s:
+                nxt.append((s, hs))
+            if he < e:
+                nxt.append((he, e))
+        out = nxt
+    return out

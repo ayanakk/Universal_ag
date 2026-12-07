@@ -31,9 +31,12 @@ _PROJECT_COLUMNS = (
     "video_size",
     "last_job_id",
     "analysis",
+    "dub",
     "spoken_langs",
     "dubbing_model",
     "v1_watermark",
+    "tts_model",
+    "voice_consent",
 )
 
 _SCHEMA = """
@@ -53,9 +56,12 @@ CREATE TABLE IF NOT EXISTS projects (
     video_size     INTEGER,
     last_job_id    TEXT,
     analysis       TEXT,
+    dub            TEXT,
     spoken_langs   TEXT NOT NULL DEFAULT '[]',
     dubbing_model  TEXT NOT NULL DEFAULT 'v2',
     v1_watermark   INTEGER NOT NULL DEFAULT 0,
+    tts_model      TEXT NOT NULL DEFAULT 'auto',
+    voice_consent  INTEGER NOT NULL DEFAULT 0,
     created_at     TEXT NOT NULL,
     updated_at     TEXT NOT NULL
 );
@@ -98,8 +104,14 @@ def init_db() -> None:
         cols = {r["name"] for r in c.execute("PRAGMA table_info(projects)")}
         if "analysis" not in cols:
             c.execute("ALTER TABLE projects ADD COLUMN analysis TEXT")
+        if "dub" not in cols:
+            c.execute("ALTER TABLE projects ADD COLUMN dub TEXT")
         if "dubbing_model" not in cols:
             c.execute("ALTER TABLE projects ADD COLUMN dubbing_model TEXT NOT NULL DEFAULT 'v2'")
+        if "tts_model" not in cols:
+            c.execute("ALTER TABLE projects ADD COLUMN tts_model TEXT NOT NULL DEFAULT 'auto'")
+        if "voice_consent" not in cols:
+            c.execute("ALTER TABLE projects ADD COLUMN voice_consent INTEGER NOT NULL DEFAULT 0")
         if "v1_watermark" not in cols:
             c.execute("ALTER TABLE projects ADD COLUMN v1_watermark INTEGER NOT NULL DEFAULT 0")
         if "spoken_langs" not in cols:
@@ -147,17 +159,19 @@ def _project_from_row(row: sqlite3.Row) -> dict[str, Any]:
     d["spoken_langs"] = json.loads(d.get("spoken_langs") or "[]")
     d["subtitles"] = bool(d["subtitles"])
     d["v1_watermark"] = bool(d.get("v1_watermark"))
+    d["voice_consent"] = bool(d.get("voice_consent"))
     d["analysis"] = json.loads(d["analysis"]) if d.get("analysis") else None
+    d["dub"] = json.loads(d["dub"]) if d.get("dub") else None
     return d
 
 
 def _encode(field: str, value: Any) -> Any:
     if field in ("target_langs", "spoken_langs"):
         return json.dumps(value)
-    if field in ("subtitles", "v1_watermark"):
+    if field in ("subtitles", "v1_watermark", "voice_consent"):
         return 1 if value else 0
-    if field == "analysis":
-        return json.dumps(value)
+    if field in ("analysis", "dub"):
+        return json.dumps(value) if value is not None else None
     return value
 
 

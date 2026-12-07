@@ -11,10 +11,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 import traceback
 from typing import Optional
 
 from server import db, paths
+from server.services import dubsteps
 from server.models import (
     AUTO_DETECT,
     DubRange,
@@ -23,6 +25,7 @@ from server.models import (
     LanguageOutput,
     LanguageOutputStatus,
     OutputType,
+    TranscriptSegment,
 )
 from server.services.dubbing import (
     parse_srt,
@@ -45,10 +48,15 @@ from server.services.ffmpeg_utils import (
     extract_audio_hq,
     compose_dub_timeline,
     cut_and_join,
+    cut_audio_sample,
+    audio_duration,
+    fit_clip,
+    convert_audio_to_mp3,
     get_video_duration,
     merge_video_with_audio,
     trim_video,
 )
+from server.services import tts_dub
 from server.services.ytdlp import download_video
 
 # In-memory job store
@@ -174,6 +182,11 @@ def create_job(
     dub_ranges: Optional[list[DubRange]] = None,
     dubbing_model: str = "v2",
     watermark: bool = False,
+    tts_model: str = "auto",
+    step: str = "full",
+    hold_export: bool = False,
+    line_ids: Optional[list[str]] = None,
+    auto_approve: bool = False,
 ) -> Job:
     # Preserve the caller's order but drop duplicates — dubbing the same
     # language twice would silently double the credit spend.
@@ -193,8 +206,13 @@ def create_job(
         outputs=[LanguageOutput(lang=l) for l in langs],
         app_project_id=app_project_id,
         dub_ranges=dub_ranges or None,
-        dubbing_model=dubbing_model if dubbing_model in ("v1", "v2") else "v2",
+        dubbing_model=dubbing_model if dubbing_model in ("v1", "v2", "tts") else "v2",
         watermark=watermark,
+        step=step,
+        hold_export=hold_export,
+        line_ids=line_ids,
+        auto_approve=auto_approve,
+        tts_model=tts_model if tts_model in ("auto", "flash", "v3") else "auto",
     )
     _jobs[job_id] = job
     persist_job(job)
@@ -267,6 +285,164 @@ async def _fetch_v1(
         print(f"[{job.id}] [{out.lang}] v1 subtitles unavailable: {exc}")
         segments = []
     return audio_path, segments
+
+
+async def _wait_for_approval(job: Job) -> bool:
+    """Pause until the user approves or cancels (or the wait times out)."""
+    job_id = job.id
+    event = asyncio.Event()
+    _approval_events[job_id] = event
+    try:
+        approved = await asyncio.wait_for(event.wait(), timeout=_APPROVAL_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        approved = False
+        print(f"[{job_id}] Approval timed out after {_APPROVAL_TIMEOUT_S}s")
+    finally:
+        _approval_events.pop(job_id, None)
+
+    if not _approval_decisions.pop(job_id, False):
+        reason = "timed out" if not approved else "cancelled by user"
+        _update(job, status=JobStatus.CANCELLED, error=f"Approval {reason}")
+        print(f"[{job_id}] Pipeline aborted — {reason}")
+        return False
+    return True
+
+
+# Several text-to-speech calls at once is fine; a flood of them is not.
+_TTS_LIMIT = asyncio.Semaphore(4)
+_RETRY_PAUSE_S = 1.5
+
+
+async def _speak_with_retry(voice_id, text, model_id, path, previous_text, next_text) -> str:
+    last: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            async with _TTS_LIMIT:
+                return await tts_dub.speak(voice_id, text, model_id, path, previous_text, next_text)
+        except Exception as exc:
+            last = exc
+            if "quota" in str(exc).lower():
+                break
+            await asyncio.sleep(_RETRY_PAUSE_S * (attempt + 1))
+    raise RuntimeError(str(last))
+
+
+def tts_estimate(model_choice: str, lines_by_lang: dict[str, list[str]]) -> tuple[int, int, float]:
+    """(characters, credits, dollars) for speaking these texts, per language."""
+    by_model: dict[str, int] = {}
+    for lang, texts in lines_by_lang.items():
+        m = tts_dub.model_for(lang, model_choice)
+        by_model[m] = by_model.get(m, 0) + sum(len(t) for t in texts)
+    chars = sum(by_model.values())
+    credits = int(sum(n * (0.5 if m == tts_dub.FLASH else 1.0) for m, n in by_model.items()))
+    return chars, credits, round(tts_dub.estimate_usd(by_model), 2)
+
+
+async def _speak_lang(job: Job, out: LanguageOutput, voice_id: str, todo: list[dict],
+                      all_lines: list[dict], total: float, model_choice: str) -> None:
+    """Speak the given lines of one language and save each to the project. Never raises."""
+    project_id = job.app_project_id
+    lang_dir = dubsteps.lang_dir(project_id, out.lang)
+    os.makedirs(os.path.join(lang_dir, "lines"), exist_ok=True)
+    try:
+        out.status = LanguageOutputStatus.DUBBING
+        model_id = tts_dub.model_for(out.lang, model_choice)
+        ordered = sorted(all_lines, key=lambda l: l["start"])
+        ends = dict(zip([l["id"] for l in ordered], tts_dub.slot_ends([(l["start"], l["end"]) for l in ordered], total)))
+        texts = {l["id"]: l["text"] for l in ordered}
+        index = {l["id"]: i for i, l in enumerate(ordered)}
+        done = 0
+        failures: list[str] = []
+
+        async def one(ln: dict) -> None:
+            nonlocal done
+            i = index[ln["id"]]
+            raw = os.path.join(lang_dir, "lines", f"{ln['id']}.raw.mp3")
+            prev = texts[ordered[i - 1]["id"]] if i > 0 else None
+            nxt = texts[ordered[i + 1]["id"]] if i + 1 < len(ordered) else None
+            try:
+                await _speak_with_retry(voice_id, ln["text"], model_id, raw, prev, nxt)
+                natural = await audio_duration(raw)
+                tempo, status = tts_dub.fit_line(natural, ln["start"], ends[ln["id"]])
+                final = os.path.join(lang_dir, "lines", f"{ln['id']}.{int(time.time() * 1000)}.wav")
+                await fit_clip(raw, final, tempo, natural / tempo)
+                dubsteps.set_line(project_id, out.lang, ln["id"], audio=final, audio_dur=round(natural / tempo, 2),
+                                  tempo=tempo, text_at_speak=ln["text"], status=status)
+            except Exception as exc:
+                failures.append(str(exc))
+                dubsteps.set_line(project_id, out.lang, ln["id"], status="failed")
+            done += 1
+            out.progress = done / max(1, len(todo))
+            _sync_progress(job)
+
+        await asyncio.gather(*(one(l) for l in todo))
+        if failures and len(failures) == len(todo):
+            raise RuntimeError(failures[0])
+        if failures:
+            out.error = f"{len(failures)} line(s) failed: {failures[0]}"
+
+        def stage(state):
+            state["langs"][out.lang]["stage"] = "dubbed"
+        dubsteps.mutate(project_id, stage)
+        out.status = LanguageOutputStatus.COMPLETED
+        out.output_path = lang_dir  # nothing is muxed yet: the files are kept for Export
+        out.progress = 1.0
+        _sync_progress(job)
+    except Exception as exc:
+        out.status = LanguageOutputStatus.FAILED
+        out.error = str(exc)
+        out.progress = 1.0
+        _sync_progress(job)
+        print(f"[{job.id}] [{out.lang}] Failed: {exc!r}")
+
+
+async def _run_speak_job(job: Job) -> None:
+    """Dub step: speak the translated lines in a cloned voice, save them, mux nothing."""
+    job_id = job.id
+    project = db.get_project(job.app_project_id)
+    state = dubsteps.get_state(job.app_project_id)
+    plan: dict[str, list[dict]] = {}
+    for lang in job.target_langs:
+        lines = state.get("langs", {}).get(lang, {}).get("lines", [])
+        if job.line_ids is not None:
+            todo = [l for l in lines if l["id"] in job.line_ids and (l.get("text") or "").strip()]
+        else:
+            todo = [l for l in lines if (l.get("text") or "").strip() and dubsteps.line_status(l) != "ready"
+                    and dubsteps.line_status(l) != "too_long"]
+        if todo:
+            plan[lang] = todo
+    if not plan:
+        raise RuntimeError("Nothing to speak: every line already has its voice")
+    total = await get_video_duration(project["video_path"])
+
+    chars, credits, usd = tts_estimate(job.tts_model, {k: [l["text"] for l in v] for k, v in plan.items()})
+    remaining = await _fetch_credits_remaining()
+    _update(job, characters=chars, estimated_credits=credits, estimated_usd=usd, credits_remaining=remaining)
+    if not job.auto_approve:
+        _update(job, status=JobStatus.AWAITING_APPROVAL, progress=8)
+        print(f"[{job_id}] Awaiting approval — {chars:,} characters, about ${usd}")
+        if not await _wait_for_approval(job):
+            return
+
+    voice_id = None
+    try:
+        _update(job, status=JobStatus.SUBMITTING, progress=12)
+        segs = [TranscriptSegment(**s) for s in (project.get("analysis") or {}).get("segments", [])]
+        pieces = tts_dub.pick_voice_sample(tts_dub.plan_segments(segs, None))
+        work = os.path.join(dubsteps.lang_dir(job.app_project_id, "_voice"))
+        sample = await cut_audio_sample(project["video_path"], pieces, os.path.join(work, "voice_sample.wav"))
+        voice_id = await tts_dub.clone_voice(sample, f"dub-{job_id[:8]}")
+        if _is_cancelled(job):
+            return
+        _update(job, status=JobStatus.DUBBING, progress=_FANOUT_START)
+        all_by_lang = {l: dubsteps.get_state(job.app_project_id)["langs"][l]["lines"] for l in plan}
+        await asyncio.gather(*(
+            _speak_lang(job, out, voice_id, plan[out.lang], all_by_lang[out.lang], total, job.tts_model)
+            for out in job.outputs if out.lang in plan
+        ))
+    finally:
+        if voice_id:
+            await tts_dub.delete_voice(voice_id)
 
 
 async def _run_language(
@@ -422,6 +598,19 @@ async def _run_language(
                 await compose_dub_timeline(audio_path, source_path, ranges, timeline)
             audio_path = timeline
 
+        if job.hold_export and job.app_project_id:
+            # Keep the dubbed track and its lines on the project; Export does the mux later.
+            lines = [{"id": sg.id, "start": sg.start_s + (job.start_time or 0.0),
+                      "end": sg.end_s + (job.start_time or 0.0), "source_text": sg.source_text,
+                      "lang": sg.lang, "text": sg.translation or "", "audio": None, "audio_dur": None,
+                      "tempo": 1.0, "text_at_speak": None, "status": "ready"} for sg in (out.segments or [])]
+            out.output_path = dubsteps.keep_track(
+                job.app_project_id, out.lang, audio_path, lines, job.dubbing_model)
+            out.status = LanguageOutputStatus.COMPLETED
+            out.progress = 1.0
+            _sync_progress(job)
+            return
+
         if job.output_type == OutputType.AUDIO:
             # Audio-only mode: convert the dubbed WAV to MP3 and set it as output.
             out.status = LanguageOutputStatus.MERGING
@@ -460,6 +649,158 @@ async def _run_language(
         traceback.print_exc()
 
 
+
+async def _run_provider_job(job: Job, work_dir: str, base_path: str, source_path: str,
+                            dub_ranges: Optional[list]) -> bool:
+    """ElevenLabs Dubbing (v1 or v2). False when the job stopped early (cancelled)."""
+    job_id = job.id
+    # Step 1b: Pause for credit approval
+    print(f"[{job_id}] Probing video duration for credit estimate...")
+    try:
+        duration_s = await get_video_duration(source_path)
+    except Exception:
+        duration_s = 60.0  # safe fallback if ffprobe fails
+
+    num_langs = len(job.target_langs)
+    estimated, estimated_usd = estimate_cost(
+        job.dubbing_model, job.watermark, duration_s, num_langs)
+    remaining = await _fetch_credits_remaining()
+
+    _update(
+        job,
+        status=JobStatus.AWAITING_APPROVAL,
+        progress=5,
+        estimated_credits=estimated,
+        estimated_usd=estimated_usd,
+        credits_remaining=remaining,
+    )
+    print(
+        f"[{job_id}] Awaiting approval — estimated {estimated:,} credits, "
+        f"balance {f'{remaining:,}' if remaining is not None else 'unknown'} remaining"
+    )
+
+    if not await _wait_for_approval(job):
+        return False
+
+    print(f"[{job_id}] Approved — proceeding to ElevenLabs upload")
+
+    if job.dubbing_model == "v1":
+        # Dubbing v1: no shared project. Every language uploads the clip and is
+        # billed on its own, so they all start here, concurrently.
+        _update(job, status=JobStatus.DUBBING, progress=_FANOUT_START)
+        print(f"[{job_id}] Dubbing (v1) into {', '.join(job.target_langs)}...")
+        estimate_s = max(duration_s * 3, 60)
+        await asyncio.gather(
+            *(
+                _run_language(job, out, work_dir, base_path, estimate_s, dub_ranges, source_path)
+                for out in job.outputs
+            )
+        )
+    else:
+        # Step 2: Upload the source media
+        _update(job, status=JobStatus.SUBMITTING, progress=8)
+        print(f"[{job_id}] Uploading video to ElevenLabs...")
+        created = await create_project(source_path, job.source_lang)
+        _update(job, project_id=created.project_id)
+        print(f"[{job_id}] Project {created.project_id} created")
+
+        if _is_cancelled(job):
+            print(f"[{job_id}] Cancelled after upload")
+            return False
+
+        # Step 3: Wait for transcription — paid for once, reused by every target
+        _update(job, status=JobStatus.TRANSCRIBING, progress=10)
+        print(
+            f"[{job_id}] Transcribing "
+            f"{'auto-detected' if job.source_lang == AUTO_DETECT else job.source_lang}"
+            " audio..."
+        )
+
+        def on_transcribe_progress(fraction: float) -> None:
+            _update(job, progress=round(10 + fraction * 25))
+
+        project = await wait_for_project(
+            created.project_id, on_progress=on_transcribe_progress
+        )
+        for w in project.warnings:
+            print(f"[{job_id}] Source warning: {w}")
+
+        if _is_cancelled(job):
+            print(f"[{job_id}] Cancelled after transcription")
+            return False
+
+        # Step 4: Submit every target language — credits are spent here, once
+        # per language. Submitting them all up front lets ElevenLabs work on
+        # them in parallel rather than one after another.
+        _update(job, status=JobStatus.DUBBING, progress=_FANOUT_START)
+        print(f"[{job_id}] Dubbing into {', '.join(job.target_langs)}...")
+
+        for out in job.outputs:
+            try:
+                target = await create_language_target(created.project_id, out.lang)
+                out.language_id = target.language_id
+                out.status = LanguageOutputStatus.DUBBING
+            except Exception as exc:
+                out.status = LanguageOutputStatus.FAILED
+                out.error = str(exc)
+                out.progress = 1.0
+                print(f"[{job_id}] [{out.lang}] Could not start: {exc}")
+
+        submitted = [o for o in job.outputs if o.language_id]
+        if not submitted:
+            raise RuntimeError(
+                "No target language could be started: "
+                + "; ".join(f"{o.lang}: {o.error}" for o in job.outputs)
+            )
+
+        if _is_cancelled(job):
+            print(f"[{job_id}] Cancelled after language submission")
+            return False
+
+        # Step 5: Fan out. Each language runs its own tail concurrently.
+        estimate_s = max((project.duration_sec or 60) * 3, 60)
+        await asyncio.gather(
+            *(
+                _run_language(job, out, work_dir, base_path, estimate_s, dub_ranges)
+                for out in submitted
+            )
+        )
+
+    return True
+
+
+async def _finish(job: Job) -> None:
+    job_id = job.id
+    if _is_cancelled(job):
+        print(f"[{job_id}] Cancelled during dubbing")
+        return False
+
+    done = [o for o in job.outputs if o.status == LanguageOutputStatus.COMPLETED]
+    failed = [o for o in job.outputs if o.status == LanguageOutputStatus.FAILED]
+
+    if not done:
+        raise RuntimeError(
+            "Every target language failed: "
+            + "; ".join(f"{o.lang}: {o.error}" for o in failed)
+        )
+
+    # A partial batch still ships — the failures are reported alongside.
+    _update(
+        job,
+        status=JobStatus.COMPLETED,
+        progress=100,
+        output_path=done[0].output_path,
+        error=(
+            "; ".join(f"{o.lang}: {o.error}" for o in failed) if failed else None
+        ),
+    )
+    print(
+        f"[{job_id}] Pipeline completed! "
+        f"{len(done)}/{len(job.outputs)} languages delivered"
+    )
+
+
+
 async def run_pipeline(job_id: str) -> None:
     """Run the full dubbing pipeline for *job_id*.
 
@@ -474,6 +815,16 @@ async def run_pipeline(job_id: str) -> None:
     job = _jobs.get(job_id)
     if not job:
         raise RuntimeError(f"Job {job_id} not found")
+
+    if job.step == "speak":
+        try:
+            await _run_speak_job(job)
+            if job.status not in (JobStatus.CANCELLED,):
+                await _finish(job)
+        except Exception as exc:
+            print(f"[{job_id}] Speak step failed: {exc!r}\n{traceback.format_exc()}")
+            _update(job, status=JobStatus.FAILED, error=str(exc) or repr(exc))
+        return
 
     work_dir = job_work_dir(job)
     os.makedirs(work_dir, exist_ok=True)
@@ -538,160 +889,9 @@ async def run_pipeline(job_id: str) -> None:
             print(f"[{job_id}] Cancelled after trim")
             return
 
-        # Step 1b: Pause for credit approval
-        print(f"[{job_id}] Probing video duration for credit estimate...")
-        try:
-            duration_s = await get_video_duration(source_path)
-        except Exception:
-            duration_s = 60.0  # safe fallback if ffprobe fails
-
-        num_langs = len(job.target_langs)
-        estimated, estimated_usd = estimate_cost(
-            job.dubbing_model, job.watermark, duration_s, num_langs)
-        remaining = await _fetch_credits_remaining()
-
-        _update(
-            job,
-            status=JobStatus.AWAITING_APPROVAL,
-            progress=5,
-            estimated_credits=estimated,
-            estimated_usd=estimated_usd,
-            credits_remaining=remaining,
-        )
-        print(
-            f"[{job_id}] Awaiting approval — estimated {estimated:,} credits, "
-            f"balance {f'{remaining:,}' if remaining is not None else 'unknown'} remaining"
-        )
-
-        event = asyncio.Event()
-        _approval_events[job_id] = event
-        try:
-            approved = await asyncio.wait_for(event.wait(), timeout=_APPROVAL_TIMEOUT_S)
-        except asyncio.TimeoutError:
-            approved = False
-            print(f"[{job_id}] Approval timed out after {_APPROVAL_TIMEOUT_S}s")
-        finally:
-            _approval_events.pop(job_id, None)
-
-        decision = _approval_decisions.pop(job_id, False)
-
-        if not decision:
-            reason = "timed out" if not approved else "cancelled by user"
-            _update(job, status=JobStatus.CANCELLED, error=f"Approval {reason}")
-            print(f"[{job_id}] Pipeline aborted — {reason}")
+        if not await _run_provider_job(job, work_dir, base_path, source_path, dub_ranges):
             return
-
-        print(f"[{job_id}] Approved — proceeding to ElevenLabs upload")
-
-        if job.dubbing_model == "v1":
-            # Dubbing v1: no shared project. Every language uploads the clip and is
-            # billed on its own, so they all start here, concurrently.
-            _update(job, status=JobStatus.DUBBING, progress=_FANOUT_START)
-            print(f"[{job_id}] Dubbing (v1) into {', '.join(job.target_langs)}...")
-            estimate_s = max(duration_s * 3, 60)
-            await asyncio.gather(
-                *(
-                    _run_language(job, out, work_dir, base_path, estimate_s, dub_ranges, source_path)
-                    for out in job.outputs
-                )
-            )
-        else:
-            # Step 2: Upload the source media
-            _update(job, status=JobStatus.SUBMITTING, progress=8)
-            print(f"[{job_id}] Uploading video to ElevenLabs...")
-            created = await create_project(source_path, job.source_lang)
-            _update(job, project_id=created.project_id)
-            print(f"[{job_id}] Project {created.project_id} created")
-
-            if _is_cancelled(job):
-                print(f"[{job_id}] Cancelled after upload")
-                return
-
-            # Step 3: Wait for transcription — paid for once, reused by every target
-            _update(job, status=JobStatus.TRANSCRIBING, progress=10)
-            print(
-                f"[{job_id}] Transcribing "
-                f"{'auto-detected' if job.source_lang == AUTO_DETECT else job.source_lang}"
-                " audio..."
-            )
-
-            def on_transcribe_progress(fraction: float) -> None:
-                _update(job, progress=round(10 + fraction * 25))
-
-            project = await wait_for_project(
-                created.project_id, on_progress=on_transcribe_progress
-            )
-            for w in project.warnings:
-                print(f"[{job_id}] Source warning: {w}")
-
-            if _is_cancelled(job):
-                print(f"[{job_id}] Cancelled after transcription")
-                return
-
-            # Step 4: Submit every target language — credits are spent here, once
-            # per language. Submitting them all up front lets ElevenLabs work on
-            # them in parallel rather than one after another.
-            _update(job, status=JobStatus.DUBBING, progress=_FANOUT_START)
-            print(f"[{job_id}] Dubbing into {', '.join(job.target_langs)}...")
-
-            for out in job.outputs:
-                try:
-                    target = await create_language_target(created.project_id, out.lang)
-                    out.language_id = target.language_id
-                    out.status = LanguageOutputStatus.DUBBING
-                except Exception as exc:
-                    out.status = LanguageOutputStatus.FAILED
-                    out.error = str(exc)
-                    out.progress = 1.0
-                    print(f"[{job_id}] [{out.lang}] Could not start: {exc}")
-
-            submitted = [o for o in job.outputs if o.language_id]
-            if not submitted:
-                raise RuntimeError(
-                    "No target language could be started: "
-                    + "; ".join(f"{o.lang}: {o.error}" for o in job.outputs)
-                )
-
-            if _is_cancelled(job):
-                print(f"[{job_id}] Cancelled after language submission")
-                return
-
-            # Step 5: Fan out. Each language runs its own tail concurrently.
-            estimate_s = max((project.duration_sec or 60) * 3, 60)
-            await asyncio.gather(
-                *(
-                    _run_language(job, out, work_dir, base_path, estimate_s, dub_ranges)
-                    for out in submitted
-                )
-            )
-
-        if _is_cancelled(job):
-            print(f"[{job_id}] Cancelled during dubbing")
-            return
-
-        done = job.completed_outputs()
-        failed = [o for o in job.outputs if o.status == LanguageOutputStatus.FAILED]
-
-        if not done:
-            raise RuntimeError(
-                "Every target language failed: "
-                + "; ".join(f"{o.lang}: {o.error}" for o in failed)
-            )
-
-        # A partial batch still ships — the failures are reported alongside.
-        _update(
-            job,
-            status=JobStatus.COMPLETED,
-            progress=100,
-            output_path=done[0].output_path,
-            error=(
-                "; ".join(f"{o.lang}: {o.error}" for o in failed) if failed else None
-            ),
-        )
-        print(
-            f"[{job_id}] Pipeline completed! "
-            f"{len(done)}/{len(job.outputs)} languages delivered"
-        )
+        await _finish(job)
 
     except Exception as exc:
         tb = traceback.format_exc()

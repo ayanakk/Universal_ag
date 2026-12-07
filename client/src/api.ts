@@ -5,8 +5,10 @@ export type Project = {
   source_lang: string;
   target_langs: string[];
   spoken_langs: string[];
-  dubbing_model: 'v1' | 'v2';
+  dubbing_model: 'v1' | 'v2' | 'tts';
   v1_watermark: boolean;
+  tts_model: 'auto' | 'flash' | 'v3';
+  voice_consent: boolean;
   subtitles: boolean;
   output_type: 'video' | 'audio';
   start_time: number | null;
@@ -28,7 +30,7 @@ export type Project = {
 export type ProjectSettings = Partial<
   Pick<
     Project,
-    'name' | 'description' | 'source_lang' | 'target_langs' | 'spoken_langs' | 'dubbing_model' | 'v1_watermark' | 'subtitles' | 'output_type' | 'start_time' | 'end_time'
+    'name' | 'description' | 'source_lang' | 'target_langs' | 'spoken_langs' | 'dubbing_model' | 'v1_watermark' | 'tts_model' | 'voice_consent' | 'subtitles' | 'output_type' | 'start_time' | 'end_time'
   >
 >;
 
@@ -67,6 +69,28 @@ export type DubPlan = {
   seconds_with_silence: number; // the same ticked ranges without cutting silence
 };
 
+/** One translated (and maybe spoken) line on the dub timeline. */
+export type DubLine = {
+  id: string;
+  start: number;
+  end: number;
+  source_text: string | null;
+  text: string;
+  status: 'text' | 'ready' | 'edited' | 'too_long' | 'failed';
+  audio_dur: number | null;
+  tempo: number;
+};
+export type DubLang = {
+  stage: 'translated' | 'dubbed';
+  model: 'tts' | 'v1' | 'v2';
+  stale: boolean;
+  lines: DubLine[];
+  has_track: boolean;
+  exports: Record<string, string>;
+  characters: number;
+};
+export type DubView = { status: 'idle' | 'translating' | 'failed'; error: string | null; langs: Record<string, DubLang> };
+
 export type VideoRange = { start?: number; end?: number };
 
 export type Analysis =
@@ -98,6 +122,17 @@ const json = (method: string, body: unknown): RequestInit => ({
 });
 
 export const api = {
+  dubGet: (id: string) => request<DubView>(`/api/projects/${id}/dub`),
+  dubTranslate: (id: string) => request<{ status: string }>(`/api/projects/${id}/dub/translate`, { method: 'POST' }),
+  dubSpeak: (id: string) => request<{ job_id: string }>(`/api/projects/${id}/dub/speak`, { method: 'POST' }),
+  dubEditLine: (id: string, lang: string, line: string, text: string) =>
+    request<DubLang>(`/api/projects/${id}/dub/${lang}/lines/${line}`, json('PUT', { text })),
+  dubRegenerate: (id: string, lang: string, line: string) =>
+    request<{ job_id: string }>(`/api/projects/${id}/dub/${lang}/lines/${line}/regenerate`, { method: 'POST' }),
+  dubExport: (id: string, lang: string, format: 'video' | 'audio', subtitles: boolean) =>
+    request<{ files: string[] }>(`/api/projects/${id}/dub/${lang}/export`, json('POST', { format, subtitles })),
+  dubDiscard: (id: string, lang: string) =>
+    request<{ ok: boolean }>(`/api/projects/${id}/dub/${lang}`, { method: 'DELETE' }),
   listProjects: () => request<Project[]>('/api/projects'),
   getProject: (id: string) => request<Project>(`/api/projects/${id}`),
   createProject: (body: ProjectSettings & { name: string }) =>

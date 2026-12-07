@@ -1565,3 +1565,25 @@ button:disabled {
 
 /* The tick boxes sit on one line; the summary goes on its own line below. */
 .dub-pick .dub-summary { flex-basis: 100%; margin-left: 0; text-align: right; }
+
+.dubtl { margin-top: 28px; border-top: 1px solid var(--rule, #ccc); padding-top: 16px; }
+.dubtl-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.dubtl-title { font-size: 15px; margin: 0; }
+.dubtl-steps { display: flex; gap: 14px; list-style: none; margin: 0; padding: 0; font-size: 12px; color: var(--ink-mute); }
+.dubtl-steps li[data-on='true'] { color: var(--ink); font-weight: 600; }
+.dubtl-steps li[data-done='true'] { text-decoration: line-through; opacity: .6; }
+.dubtl-tabs { display: flex; gap: 6px; margin: 10px 0; }
+.dubtl-tabs button[data-on='true'] { font-weight: 700; }
+.dubtl-lines { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; max-height: 420px; overflow-y: auto; }
+.dubline { display: grid; grid-template-columns: 48px 1fr auto; gap: 10px; align-items: start; padding: 6px 0; border-bottom: 1px solid rgba(128,128,128,.15); }
+.dubline-time { font-family: var(--mono); font-size: 11px; background: none; border: none; cursor: pointer; color: var(--ink-mute); padding: 2px 0; }
+.dubline-src { margin: 0 0 4px; font-size: 11.5px; color: var(--ink-mute); }
+.dubline-text textarea { width: 100%; font: inherit; font-size: 13px; resize: vertical; box-sizing: border-box; }
+.dubline-side { display: flex; flex-direction: column; gap: 4px; align-items: flex-end; }
+.dubline .chip { font-style: normal; font-size: 10.5px; font-family: var(--mono); color: var(--ink-mute); }
+.dubline .chip[data-s='ready'] { color: #2a9d5c; }
+.dubline .chip[data-s='too_long'], .dubline .chip[data-s='failed'] { color: var(--alert, #c0392b); }
+.dubline .chip[data-s='edited'] { color: #c98a00; }
+.dubtl-actions { display: flex; gap: 16px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+.dubtl-export { margin-top: 16px; padding-top: 12px; border-top: 1px dashed rgba(128,128,128,.4); }
+.dubtl-links a { margin-right: 10px; }

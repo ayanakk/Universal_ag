@@ -71,7 +71,7 @@ def _to_response(p: dict[str, Any]) -> ProjectResponse:
         **extra,
         **{k: p[k] for k in (
             "id", "name", "description", "source_lang", "target_langs", "spoken_langs", "subtitles",
-            "dubbing_model", "v1_watermark",
+            "dubbing_model", "v1_watermark", "tts_model", "voice_consent",
             "output_type", "start_time", "end_time", "source_url", "video_filename",
             "video_size", "last_job_id", "created_at", "updated_at",
         )},
@@ -139,7 +139,7 @@ async def update_project(project_id: str, body: ProjectUpdate):
     # Only fields the client actually sent; an explicit null clears a time bound.
     changes = body.model_dump(exclude_unset=True)
     for required in ("name", "source_lang", "target_langs", "subtitles", "output_type",
-                     "dubbing_model", "v1_watermark"):
+                     "dubbing_model", "v1_watermark", "tts_model", "voice_consent"):
         if required in changes and changes[required] is None:
             return _error(400, f"{required} cannot be null")
     if "name" in changes:
@@ -152,8 +152,10 @@ async def update_project(project_id: str, body: ProjectUpdate):
         changes["target_langs"] = list(dict.fromkeys(changes["target_langs"]))
     if "spoken_langs" in changes:
         changes["spoken_langs"] = list(dict.fromkeys(changes["spoken_langs"] or []))
-    if "dubbing_model" in changes and changes["dubbing_model"] not in ("v1", "v2"):
-        return _error(400, "dubbing_model must be v1 or v2")
+    if "dubbing_model" in changes and changes["dubbing_model"] not in ("v1", "v2", "tts"):
+        return _error(400, "dubbing_model must be v1, v2 or tts")
+    if "tts_model" in changes and changes["tts_model"] not in ("auto", "flash", "v3"):
+        return _error(400, "tts_model must be auto, flash or v3")
     if "output_type" in changes:
         changes["output_type"] = OutputType(changes["output_type"]).value
 
@@ -517,6 +519,10 @@ async def convert_project(
     if _job_is_active(project["last_job_id"]):
         return _error(409, "A dubbing job is already running for this project")
 
+    tts = project["dubbing_model"] == "tts"
+    if tts:
+        return _error(400, "The voice clone method runs in steps: Translate first, then Dub, then Export")
+
     skip_silence = bool(body and body.skip_silence)
     if skip_silence and project["analysis"] and project["analysis"].get("status") == "done":
         chosen = [r for r in _plan(project["analysis"], True) if r["selected"]]
@@ -561,6 +567,7 @@ async def convert_project(
         app_project_id=project_id,
         dubbing_model=project["dubbing_model"],
         watermark=project["v1_watermark"],
+        hold_export=True,  # the dubbed track is kept on the project; Export makes the video
     )
     db.update_project(project_id, last_job_id=job_id)
     background_tasks.add_task(run_pipeline, job_id)

@@ -270,6 +270,7 @@ async def job_status(job_id: str):
         total_count=len(job.outputs),
         estimated_credits=job.estimated_credits,
         estimated_usd=job.estimated_usd,
+        characters=job.characters,
         dubbing_model=job.dubbing_model,
         credits_remaining=job.credits_remaining,
     )

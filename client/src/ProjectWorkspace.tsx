@@ -3,6 +3,7 @@ import type { Project } from './api';
 import { api } from './api';
 import LanguageTimeline, { type Selection } from './LanguageTimeline';
 import { AddVideo, TrimPanel } from './VideoPanels';
+import DubTimeline from './DubTimeline';
 
 
 type TranscriptSegment = {
@@ -31,6 +32,7 @@ type JobStatus =
   | 'awaiting_approval'
   | 'submitting'
   | 'transcribing'
+  | 'translating'
   | 'dubbing'
   | 'downloading'
   | 'merging'
@@ -46,6 +48,7 @@ const STATUS_LABELS: Record<string, string> = {
   awaiting_approval: 'Awaiting your approval',
   submitting: 'Sending the audio to dub',
   transcribing: 'Transcribing the source audio',
+  translating: 'Translating the transcript',
   dubbing: "Dubbing into each speaker's voice",
   downloading: 'Collecting the dubbed audio',
   merging: 'Laying the dub back on the video',
@@ -200,6 +203,19 @@ const STAGES: { label: string; match: JobStatus[]; rangeOnly?: boolean }[] = [
   { label: 'Mix onto the video', match: ['downloading', 'merging'] },
 ];
 
+/** The Dub step of the voice clone method (translating happens before, on the timeline). */
+const TTS_STAGES: typeof STAGES = [
+  { label: 'Awaiting approval', match: ['awaiting_approval'] },
+  { label: 'Clone the voice', match: ['submitting'] },
+  { label: 'Speak the translation', match: ['dubbing'] },
+];
+
+/** Text-to-speech is billed per character. A minute of speech is roughly 900 characters
+ *  (about 15 a second), so the preview before translating is only a guess; the approval
+ *  box shows the real count. $0.08 per 1,000 characters ($0.04 on Flash). */
+const TTS_CHARS_PER_MIN = 900;
+const TTS_USD_PER_1K = { standard: 0.08, flash: 0.04 };
+
 type Props = {
   project: Project;
   onBack: () => void;
@@ -337,7 +353,10 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
   const [languages, setLanguages] = useState<LanguageStatus[]>([]);
   const [targetQuery, setTargetQuery] = useState('');
   const [wantSubtitles, setWantSubtitles] = useState(project.subtitles);
-  const [dubModel, setDubModel] = useState<'v1' | 'v2'>(project.dubbing_model ?? 'v2');
+  const [dubTick, setDubTick] = useState(0);
+  const [dubModel, setDubModel] = useState<'v1' | 'v2' | 'tts'>(project.dubbing_model ?? 'v2');
+  const [ttsModel, setTtsModel] = useState<'auto' | 'flash' | 'v3'>(project.tts_model ?? 'auto');
+  const [voiceConsent, setVoiceConsent] = useState(project.voice_consent ?? false);
   const [v1Watermark, setV1Watermark] = useState(project.v1_watermark ?? false);
   const [outputType, setOutputType] = useState<'video' | 'audio'>(
     project.output_type === 'audio' ? 'audio' : 'video'
@@ -347,6 +366,7 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
   // Credit approval state — populated when the pipeline pauses at AWAITING_APPROVAL
   const [approval, setApproval] = useState<{
     estimated_usd: number | null;
+    characters: number | null;
     dubbing_model: string;
     estimated_credits: number;
     credits_remaining: number;
@@ -432,6 +452,8 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
       end_time: updated.end_time,
       dubbing_model: updated.dubbing_model,
       v1_watermark: updated.v1_watermark,
+      tts_model: updated.tts_model ?? 'auto',
+      voice_consent: updated.voice_consent ?? false,
     });
     setPanel(null);
   };
@@ -452,6 +474,7 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
         if (data.status === 'awaiting_approval') {
           setApproval({
             estimated_usd: data.estimated_usd ?? null,
+            characters: data.characters ?? null,
             dubbing_model: data.dubbing_model ?? 'v2',
             estimated_credits: data.estimated_credits ?? 0,
             credits_remaining: data.credits_remaining ?? 0,
@@ -507,27 +530,30 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
     }
   };
 
-  /** Every language plus its subtitles, in one zip. */
-  const handleDownloadAll = () => {
-    if (jobId) window.open(`/api/download-all/${jobId}`, '_blank');
-  };
-
-  const handleDownloadOne = (lang: string) => {
-    if (jobId) window.open(`/api/download/${jobId}?lang=${lang}`, '_blank');
-  };
-
-  const handleDownloadSubs = (lang: string, format: 'srt' | 'vtt') => {
-    if (jobId) {
-      window.open(`/api/subtitles/${jobId}?lang=${lang}&format=${format}`, '_blank');
+  /** Step 1 of the voice clone method: translate, shown on the dub timeline (no ElevenLabs cost). */
+  const handleTranslate = async () => {
+    setError(null);
+    try {
+      await saveSettings();
+      await api.dubTranslate(project.id);
+      setDubTick((n) => n + 1);
+    } catch (err: any) {
+      setError(err.message || 'Could not start the translation');
     }
   };
 
-  const handleDownloadSourceSubs = () => {
-    if (jobId && languages.length > 0) {
-      window.open(
-        `/api/subtitles/${jobId}?lang=${languages[0].lang}&format=srt&track=source`,
-        '_blank'
-      );
+  /** Dub step / one-line regenerate: a job like any other, so the same progress and approval box apply. */
+  const startDubJob = async (start: () => Promise<{ job_id: string }>) => {
+    setError(null);
+    try {
+      await saveSettings();
+      const data = await start();
+      setStatus('submitting');
+      setProgress(0);
+      setJobId(data.job_id);
+      pollStatus(data.job_id);
+    } catch (err: any) {
+      setError(err.message || 'Could not start dubbing');
     }
   };
 
@@ -608,6 +634,8 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
     end_time: useSection ? sectionEnd : null,
     dubbing_model: dubModel,
     v1_watermark: v1Watermark,
+    tts_model: ttsModel,
+    voice_consent: voiceConsent,
   };
   const settingsKey = JSON.stringify(settings);
   const savedKey = useRef(
@@ -620,6 +648,8 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
       end_time: project.end_time,
       dubbing_model: project.dubbing_model ?? 'v2',
       v1_watermark: project.v1_watermark ?? false,
+      tts_model: project.tts_model ?? 'auto',
+      voice_consent: project.voice_consent ?? false,
     })
   );
 
@@ -654,11 +684,17 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
   const billedSeconds = sendsRanges
     ? useSection ? null : selection!.seconds
     : sectionLength !== null ? sectionLength : useSection ? null : duration;
+  const ttsFlash = ttsModel === 'flash';
   const creditsPerMin =
-    dubModel === 'v1'
-      ? v1Watermark ? V1_CREDITS_PER_MIN.watermark : V1_CREDITS_PER_MIN.clean
-      : CREDITS_PER_MIN_PER_LANG;
-  const usdPerMin = dubModel === 'v1' ? (v1Watermark ? USD_PER_MIN.v1Watermark : USD_PER_MIN.v1) : USD_PER_MIN.v2;
+    dubModel === 'tts'
+      ? TTS_CHARS_PER_MIN * (ttsFlash ? 0.5 : 1)
+      : dubModel === 'v1'
+        ? v1Watermark ? V1_CREDITS_PER_MIN.watermark : V1_CREDITS_PER_MIN.clean
+        : CREDITS_PER_MIN_PER_LANG;
+  const usdPerMin =
+    dubModel === 'tts'
+      ? (TTS_CHARS_PER_MIN / 1000) * (ttsFlash ? TTS_USD_PER_1K.flash : TTS_USD_PER_1K.standard)
+      : dubModel === 'v1' ? (v1Watermark ? USD_PER_MIN.v1Watermark : USD_PER_MIN.v1) : USD_PER_MIN.v2;
   const billedMinutes = billedSeconds && targetLangs.length > 0 ? (billedSeconds / 60) * targetLangs.length : null;
   const creditEstimate = billedMinutes !== null ? Math.round(billedMinutes * creditsPerMin) : null;
   const usdEstimate = billedMinutes !== null ? billedMinutes * usdPerMin : null;
@@ -688,10 +724,9 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
   const hiddenTargetCount =
     selectableTargets.filter(matchesQuery).length - visibleTargets.length;
 
-  const deliveredLangs = languages.filter((l) => l.has_output);
   const failedLangs = languages.filter((l) => l.status === 'failed');
 
-  const visibleStages = STAGES.filter((s) => !s.rangeOnly || useSection);
+  const visibleStages = (dubModel === 'tts' ? TTS_STAGES : STAGES).filter((s) => !s.rangeOnly || useSection);
   const stageIndex = visibleStages.findIndex((s) => s.match.includes(status));
 
   return (
@@ -1008,6 +1043,7 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
                     {([
                       ['v2', 'v2 · best quality', 'about $2.20 per minute per language'],
                       ['v1', 'v1 · cheaper', v1Watermark ? 'about $0.33 per minute (watermark)' : 'about $0.50 per minute'],
+                      ['tts', 'Translate + voice clone · cheapest', ttsFlash ? 'about $0.04 per 1,000 characters (~$0.04 a minute)' : 'about $0.08 per 1,000 characters (~$0.07 a minute)'],
                     ] as const).map(([v, name, note]) => (
                       <label key={v} className="radio" data-on={dubModel === v}>
                         <input type="radio" name="dub-model" checked={dubModel === v} disabled={isProcessing}
@@ -1016,6 +1052,30 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
                       </label>
                     ))}
                   </div>
+                  {dubModel === 'tts' && (
+                    <>
+                      <label className="row-label" style={{ display: 'block', marginTop: 10 }}>
+                        Speech model{' '}
+                        <select value={ttsModel} disabled={isProcessing}
+                          onChange={(e) => setTtsModel(e.target.value as 'auto' | 'flash' | 'v3')}>
+                          <option value="auto">Automatic (best that speaks the language)</option>
+                          <option value="flash">Flash (half price; no Malayalam)</option>
+                          <option value="v3">v3 (newest; the only one for Malayalam)</option>
+                        </select>
+                      </label>
+                      <label className="check" style={{ marginTop: 8 }}>
+                        <input type="checkbox" checked={voiceConsent} disabled={isProcessing}
+                          onChange={(e) => setVoiceConsent(e.target.checked)} />
+                        <span>I have the right to clone the voice of the speaker(s) in this video</span>
+                      </label>
+                      <p className="readout" style={{ marginTop: 8 }}>
+                        Translates the transcript (Google) and speaks it in one voice cloned from the video, placed over
+                        the original audio only in the ticked parts: no background sound, one voice for everyone. Needs a
+                        transcript with words (use “Write the words” with Scribe or Whisper medium). The voice is
+                        removed from your ElevenLabs account afterwards. It runs in steps on the dub timeline: Translate, then Dub, then Export.
+                      </p>
+                    </>
+                  )}
                   {dubModel === 'v1' && (
                     <>
                       <label className="check" style={{ marginTop: 8 }}>
@@ -1059,7 +1119,7 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
                     <button
                       type="button"
                       className="go"
-                      onClick={() => handleConvert()}
+                      onClick={() => (dubModel === 'tts' ? handleTranslate() : handleConvert())}
                       disabled={!!sectionError || targetLangs.length === 0 || selection?.count === 0}
                     >
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -1069,13 +1129,15 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
                         <line x1="15" y1="15" x2="21" y2="21" />
                         <line x1="4" y1="4" x2="9" y2="9" />
                       </svg>
-                      {targetLangs.length === 1
-                        ? `Dub to ${nameOf(targetLangs[0])}`
-                        : `Dub to ${targetLangs.length} languages`}
+                      {dubModel === 'tts'
+                        ? targetLangs.length === 1 ? `Translate to ${nameOf(targetLangs[0])}` : `Translate to ${targetLangs.length} languages`
+                        : targetLangs.length === 1
+                          ? `Dub to ${nameOf(targetLangs[0])}`
+                          : `Dub to ${targetLangs.length} languages`}
                     </button>
                   )}
 
-                  {status === 'idle' && (
+                  {status === 'idle' && dubModel !== 'tts' && (
                     <button
                       type="button"
                       className="again"
@@ -1142,87 +1204,20 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
 
                   {status === 'completed' && (
                     <div className="done">
-                      <button
-                        type="button"
-                        className="get"
-                        onClick={
-                          deliveredLangs.length > 1
-                            ? handleDownloadAll
-                            : () => handleDownloadOne(deliveredLangs[0]?.lang)
-                        }
-                        style={{ width: '100%' }}
-                      >
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                          <polyline points="7 10 12 15 17 10" />
-                          <line x1="12" y1="15" x2="12" y2="3" />
-                        </svg>
-                        {deliveredLangs.length > 1
-                          ? `Download all ${deliveredLangs.length} · .zip`
-                          : outputType === 'audio' ? 'Download the audio' : 'Download the dub'}
-                      </button>
-
-                      {deliveredLangs.length > 1 && (
-                        <p className="readout" style={{ marginTop: '8px' }}>
-                          {wantSubtitles
-                            ? 'Video + .srt + .vtt for each language'
-                            : 'One video per language'}
-                        </p>
-                      )}
-
+                      <p className="readout">
+                        {dubModel === 'tts' ? 'The voice is ready.' : 'The dub is ready.'} Preview it and export it on the dub timeline below.
+                      </p>
                       {failedLangs.length > 0 && (
                         <p className="readout bad" style={{ marginTop: '8px' }}>
-                          {failedLangs.map((l) => nameOf(l.lang)).join(', ')}{' '}
-                          {failedLangs.length === 1 ? 'did not' : 'did not'} finish —
-                          the rest are ready.
+                          {failedLangs.map((l) => nameOf(l.lang)).join(', ')} did not finish. The rest are ready.
                         </p>
                       )}
-
-                      <div className="filelist">
-                        {deliveredLangs.map((l) => (
-                          <div key={l.lang} className="filerow">
-                            <span className="filerow-name">{nameOf(l.lang)}</span>
-                            <span className="filerow-links">
-                              <button
-                                type="button"
-                                onClick={() => handleDownloadOne(l.lang)}
-                              >
-                                {outputType === 'audio' ? 'mp3' : 'mp4'}
-                              </button>
-                              {l.has_subtitles && (
-                                <>
-                                  <button type="button" onClick={() => handleDownloadSubs(l.lang, 'srt')}>
-                                    srt
-                                  </button>
-                                  <button type="button" onClick={() => handleDownloadSubs(l.lang, 'vtt')}>
-                                    vtt
-                                  </button>
-                                </>
-                              )}
-                            </span>
-                          </div>
-                        ))}
-                        {deliveredLangs.some((l) => l.has_subtitles) && (
-                          <div className="filerow">
-                            <span className="filerow-name">
-                              {nameOf(sourceLang)} (original)
-                            </span>
-                            <span className="filerow-links">
-                              <button type="button" onClick={handleDownloadSourceSubs}>
-                                srt
-                              </button>
-                            </span>
-                          </div>
-                        )}
-                      </div>
-
                       <button type="button" className="again" onClick={handleReset} style={{ width: '100%', marginTop: '10px' }}>
-                        Dub again
+                        Back to settings
                       </button>
                     </div>
                   )}
 
-                  
                   {status === 'cancelled' && (
                     <div className="failure">
                       <p>Workflow was cancelled.</p>
@@ -1244,6 +1239,22 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
               </section>
             </div>
           </section>
+        )}
+
+        {hasSource && (
+          <DubTimeline
+            project={{ ...project, dubbing_model: dubModel, voice_consent: voiceConsent }}
+            videoRef={videoRef}
+            jobStatus={status}
+            busy={isProcessing}
+            nameOf={nameOf}
+            onSpeak={() => startDubJob(() => api.dubSpeak(project.id))}
+            onRegenerate={(lang, line) => startDubJob(() => api.dubRegenerate(project.id, lang, line))}
+            outputType={outputType}
+            wantSubtitles={wantSubtitles}
+            onSeek={seekTo}
+            refresh={dubTick}
+          />
         )}
 
             {segments.length > 0 && (
@@ -1310,6 +1321,9 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
               gap: '12px',
             }}>
               {([
+                ...(approval.dubbing_model === 'tts' && approval.characters !== null
+                  ? [['Characters to speak', approval.characters.toLocaleString(), '#f0c040']] as [string, string, string][]
+                  : []),
                 ['Estimated credits needed', `~${approval.estimated_credits.toLocaleString()}`, '#f0c040'],
                 ['Your current balance', approval.credits_remaining.toLocaleString(),
                   approval.credits_remaining >= approval.estimated_credits ? '#5af0a0' : '#f05a5a'],
