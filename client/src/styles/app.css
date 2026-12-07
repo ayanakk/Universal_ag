@@ -1551,3 +1551,10 @@ button:disabled {
 .statusrow[data-state='running'] .mark { color: var(--signal); }
 .statusrow[data-state='bad'] .mark { color: var(--alert); }
 .statusrow[data-state='todo'] .mark { color: var(--ink-mute); }
+
+.timeline-boundary { position: absolute; top: -3px; bottom: -3px; width: 12px; margin-left: -6px; cursor: ew-resize; z-index: 3; touch-action: none; }
+.timeline-boundary::after { content: ''; position: absolute; left: 5px; width: 2px; top: 0; bottom: 0; background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5); }
+.timeline-boundary:hover::after { background: var(--signal); }
+.timeinput { width: 52px; padding: 2px 4px; font-family: var(--mono); font-size: 11px; background: var(--panel); border: 1px solid var(--rule); color: var(--ink); }
+.timeinput:disabled { opacity: 0.5; }
+.timeline-range button { text-decoration: underline dotted; text-underline-offset: 3px; }

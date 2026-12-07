@@ -17,6 +17,8 @@ type Props = {
   player: React.ReactNode;
   /** Reports what is ticked for dubbing (null until there is a transcript). */
   onSelection?: (s: Selection | null) => void;
+  /** Stretches the player should jump over (unticked ranges); empty when everything plays. */
+  onSkipRanges?: (ranges: { start: number; end: number }[]) => void;
 };
 
 export type Selection = {
@@ -32,6 +34,16 @@ const SCRIBE_USD_PER_HOUR = 0.4;
 /** Lines the speech model was not sure about are shown greyed out. Keep in step with LOW_CONFIDENCE (server). */
 const LOW_CONFIDENCE = 0.5;
 const isLow = (c?: number | null) => c != null && c < LOW_CONFIDENCE;
+
+const MIN_PART = 0.5; // a range cannot be shorter than this when edited
+
+/** "90", "1:30" or "1:02:03" (decimals allowed) -> seconds, or NaN. */
+function parseClock(text: string): number {
+  const t = text.trim();
+  const parts = t.split(':');
+  if (!t || parts.length > 3 || parts.some((p) => !/^\d+(\.\d+)?$/.test(p))) return NaN;
+  return parts.reduce((total, p) => total * 60 + Number(p), 0);
+}
 
 const money = (usd: number) => (usd < 0.01 ? 'less than $0.01' : `$${usd.toFixed(2)}`);
 
@@ -92,7 +104,7 @@ function AddLanguage({ options, disabled, onPick }: {
 }
 
 export default function LanguageTimeline({
-  projectId, currentTime, videoDuration, onSeek, langName, langOptions, spokenLangs, onSpokenChange, player, onSelection,
+  projectId, currentTime, videoDuration, onSeek, langName, langOptions, spokenLangs, onSpokenChange, player, onSelection, onSkipRanges,
 }: Props) {
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -176,6 +188,80 @@ export default function LanguageTimeline({
     }
   };
 
+  // ---- editing the timeline: move a boundary, split at the playhead, merge ----
+  const saveLayout = async (ranges: LangRange[]) => {
+    if (analysis?.status !== 'done') return;
+    const prev = analysis;
+    setAnalysis({ ...analysis, ranges }); // optimistic; rolled back if the save fails
+    try {
+      setAnalysis(await api.editLayout(
+        projectId, ranges.map((r) => ({ start: r.start, end: r.end, lang: r.lang, selected: r.selected }))));
+    } catch (e: any) {
+      setAnalysis(prev);
+      setError(e.message);
+    }
+  };
+  /** Ranges with the boundary after index i moved to `at` (clamped), or null if unchanged. */
+  const withBoundary = (ranges: LangRange[], i: number, at: number): LangRange[] | null => {
+    const a = ranges[i], b = ranges[i + 1];
+    if (!a || !b) return null;
+    const t = Math.min(b.end - MIN_PART, Math.max(a.start + MIN_PART, at));
+    if (Math.abs(t - a.end) < 0.01) return null;
+    return ranges.map((r, k) => (k === i ? { ...r, end: t } : k === i + 1 ? { ...r, start: t } : r));
+  };
+  const [dragB, setDragB] = useState<{ i: number; at: number } | null>(null);
+  const boundaryDown = (i: number) => (e: React.PointerEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const el = e.currentTarget as HTMLElement;
+    el.setPointerCapture(e.pointerId);
+    const move = (ev: PointerEvent) => {
+      const at = timeAt(ev.clientX);
+      setDragB({ i, at });
+      latest.current.onSeek(at);
+    };
+    const up = (ev: PointerEvent) => {
+      el.removeEventListener('pointermove', move);
+      el.removeEventListener('pointerup', up);
+      setDragB(null);
+      if (analysis?.status === 'done') {
+        const next = withBoundary(analysis.ranges, i, timeAt(ev.clientX));
+        if (next) saveLayout(next);
+      }
+    };
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', up);
+  };
+  const setStart = (i: number, text: string) => {
+    if (analysis?.status !== 'done') return;
+    const t = parseClock(text);
+    if (Number.isNaN(t)) { setError('Enter a time like 1:30 or 90'); return; }
+    setError(null);
+    const next = withBoundary(analysis.ranges, i - 1, t);
+    if (next) saveLayout(next);
+  };
+  const splitAt = (i: number) => {
+    if (analysis?.status !== 'done') return;
+    const r = analysis.ranges[i];
+    const t = currentTime;
+    if (t < r.start + MIN_PART || t > r.end - MIN_PART) {
+      setError('Move the video to a point inside this part first (at least half a second from its edges).');
+      return;
+    }
+    setError(null);
+    saveLayout([...analysis.ranges.slice(0, i), { ...r, end: t }, { ...r, id: `${r.id}b`, start: t },
+      ...analysis.ranges.slice(i + 1)]);
+  };
+  const mergeInto = (i: number) => {
+    // Absorb range i into its neighbour: the one before it, or the next for the first range.
+    if (analysis?.status !== 'done' || analysis.ranges.length < 2) return;
+    const rs = analysis.ranges;
+    const j = i > 0 ? i - 1 : 1;
+    const keep = rs[j];
+    const merged = { ...keep, start: Math.min(keep.start, rs[i].start), end: Math.max(keep.end, rs[i].end) };
+    saveLayout(rs.filter((_, k) => k !== i).map((r) => (r === keep ? merged : r)));
+  };
+
   const tick = async (ids: string[], selected: boolean) => {
     if (analysis?.status !== 'done' || ids.length === 0) return;
     const prev = analysis;
@@ -208,6 +294,21 @@ export default function LanguageTimeline({
     reportRef.current?.(selection);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selKey]);
+
+  // Playback jumps over unticked ranges, so only the ticked parts are heard.
+  const [playTicked, setPlayTicked] = useState(() => localStorage.getItem('playTicked') !== 'no');
+  const skip =
+    playTicked && analysis?.status === 'done' && selection && !selection.all
+      ? analysis.ranges.filter((r) => !r.selected).map((r) => ({ start: r.start, end: r.end }))
+      : [];
+  const skipKey = JSON.stringify(skip);
+  const skipRef = useRef(onSkipRanges);
+  skipRef.current = onSkipRanges;
+  useEffect(() => {
+    skipRef.current?.(skip);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [skipKey]);
+  useEffect(() => () => skipRef.current?.([]), []);
 
   // Keep the playing line in view without scrolling the whole page.
   const activeId =
@@ -244,6 +345,10 @@ export default function LanguageTimeline({
     const box = barRef.current!.getBoundingClientRect();
     return Math.max(0, Math.min(1, (clientX - box.left) / box.width)) * duration;
   };
+
+  // While a boundary is being dragged the bar shows where it would land.
+  const shownRanges =
+    done && dragB ? withBoundary(done.ranges, dragB.i, dragB.at) ?? done.ranges : done?.ranges ?? [];
 
   const latest = useRef({ currentTime, duration, onSeek });
   latest.current = { currentTime, duration, onSeek };
@@ -298,7 +403,7 @@ export default function LanguageTimeline({
               aria-valuenow={Math.round(currentTime)}
               className="timeline-bar"
             >
-              {done.ranges.map((r) => (
+              {shownRanges.map((r) => (
                 <div
                   key={r.id}
                   title={`${label(r.lang)} · ${clock(r.start)}–${clock(r.end)}`}
@@ -309,6 +414,15 @@ export default function LanguageTimeline({
                     background: colorOf(r.lang),
                     opacity: r.selected ? 0.85 : 0.18,
                   }}
+                />
+              ))}
+              {shownRanges.slice(0, -1).map((r, i) => (
+                <div
+                  key={`b${r.id}`}
+                  className="timeline-boundary"
+                  title="Drag to move where this language changes"
+                  style={{ left: `${(r.end / duration) * 100}%` }}
+                  onPointerDown={boundaryDown(i)}
                 />
               ))}
               <div className="timeline-head" style={{ left: `${Math.min(100, (currentTime / duration) * 100)}%` }} />
@@ -334,6 +448,15 @@ export default function LanguageTimeline({
                   </label>
                 );
               })}
+              {selection && !selection.all && (
+                <label className="check" title="Skip the unticked parts while playing">
+                  <input type="checkbox" checked={playTicked} onChange={(e) => {
+                    setPlayTicked(e.target.checked);
+                    localStorage.setItem('playTicked', e.target.checked ? 'yes' : 'no');
+                  }} />
+                  <span>Play only ticked</span>
+                </label>
+              )}
               {selection && (
                 <span className="readout" style={{ marginLeft: 'auto' }}>
                   {selection.count === 0
@@ -346,7 +469,7 @@ export default function LanguageTimeline({
             </div>
 
             <div className="timeline-legend">
-              {done.ranges.map((r) => (
+              {done.ranges.map((r, i) => (
                 <span key={r.id} className="readout timeline-range">
                   <input
                     type="checkbox"
@@ -355,9 +478,18 @@ export default function LanguageTimeline({
                     aria-label={`Dub ${clock(r.start)}–${clock(r.end)}`}
                   />
                   <i style={{ background: colorOf(r.lang) }} />
-                  <button type="button" onClick={() => onSeek(r.start)}>
-                    {clock(r.start)}–{clock(r.end)}
-                  </button>
+                  <button type="button" title="Play from here" onClick={() => onSeek(r.start)}>▶</button>
+                  <input
+                    key={`${r.id}-${r.start}`}
+                    className="timeinput"
+                    defaultValue={clock(r.start)}
+                    disabled={i === 0}
+                    title={i === 0 ? 'The first part starts at the beginning' : 'Start time (m:ss) — edit to move the boundary'}
+                    aria-label={`Start of part ${i + 1}`}
+                    onBlur={(e) => { if (e.target.value.trim() !== clock(r.start)) setStart(i, e.target.value); }}
+                    onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
+                  />
+                  <span>–&nbsp;{clock(r.end)}</span>
                   <select
                     value={r.lang}
                     onChange={(e) => relabel(r, e.target.value)}
@@ -370,6 +502,14 @@ export default function LanguageTimeline({
                       <option key={l.code} value={l.code}>{l.name}</option>
                     ))}
                   </select>
+                  <button type="button" title="Split this part at the video's current time" onClick={() => splitAt(i)}>
+                    Split
+                  </button>
+                  {done.ranges.length > 1 && (
+                    <button type="button" title="Merge this part into its neighbour" onClick={() => mergeInto(i)}>
+                      Merge
+                    </button>
+                  )}
                 </span>
               ))}
             </div>

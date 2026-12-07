@@ -492,6 +492,16 @@ class RangeEdit(BaseModel):
     selected: Optional[bool] = None
 
 
+class LayoutRange(BaseModel):
+    start: float
+    end: float
+    lang: str
+    selected: bool = True
+
+
+MIN_LAYOUT_S = 0.2
+
+
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
@@ -665,6 +675,53 @@ async def import_transcript(project_id: str, body: Any = Body(...)):
         except Exception:
             pass
     analysis = _build_analysis(segments, duration, "import")
+    db.update_project(project_id, analysis=analysis)
+    return analysis
+
+
+@router.put("/{project_id}/analysis/layout")
+async def save_layout(project_id: str, layout: list[LayoutRange]):
+    """Replace the whole range list: move boundaries, split or merge ranges.
+
+    Ranges must be in order and must not overlap. Segments follow the range
+    their middle falls in, and take its language.
+    """
+    project = db.get_project(project_id)
+    if not project:
+        return _error(404, "Project not found")
+    analysis = project["analysis"]
+    if not analysis or analysis.get("status") != "done":
+        return _error(409, "Nothing to edit yet — transcribe first")
+    if not layout:
+        return _error(400, "At least one range is needed")
+
+    limit = float(analysis.get("duration") or 0) or None
+    prev_end = 0.0
+    for i, r in enumerate(layout):
+        if not r.lang.strip():
+            return _error(400, "lang cannot be empty")
+        if r.start < 0 or (limit and r.end > limit + 0.05):
+            return _error(400, "A range is outside the video")
+        if r.end - r.start < MIN_LAYOUT_S:
+            return _error(400, f"Range {i + 1} is shorter than {MIN_LAYOUT_S} seconds")
+        if r.start < prev_end - 1e-6:
+            return _error(400, f"Range {i + 1} overlaps the one before it")
+        prev_end = r.end
+
+    ranges = [
+        {"id": f"r{i}", "lang": r.lang.strip(), "start": round(r.start, 3), "end": round(r.end, 3),
+         "segment_ids": [], "selected": r.selected}
+        for i, r in enumerate(layout)
+    ]
+    for seg in analysis["segments"]:
+        mid = (seg["start_s"] + seg["end_s"]) / 2
+        # The range holding the middle; in a gap, the nearest one.
+        home = next((x for x in ranges if x["start"] <= mid < x["end"]), None) or min(
+            ranges, key=lambda x: min(abs(mid - x["start"]), abs(mid - x["end"])))
+        home["segment_ids"].append(seg["id"])
+        seg["lang"] = home["lang"]
+    analysis["ranges"] = ranges
+    analysis["updated_at"] = _now()
     db.update_project(project_id, analysis=analysis)
     return analysis
 

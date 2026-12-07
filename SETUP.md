@@ -275,6 +275,19 @@ Player shortcuts (when no text field is focused): `Space`/`K` play-pause, `←`/
 5 s, `J`/`L` 10 s, `<`/`>` speed, `M` mute, `F` fullscreen. On the language
 timeline: click or drag to scrub, mouse wheel to step 2 s (1 s with Shift).
 
+### Editing the timeline
+
+If the detected language changes are slightly off, fix them by hand (saved with the
+project, and what gets dubbed follows the edited ranges):
+
+- **Drag** the white handle between two parts on the bar to move where the language changes
+  (the player follows the handle).
+- **Type** a new start time (`1:30` or `90`) in a part's time box; the part before it ends
+  there. The first part always starts at 0.
+- **Split** cuts the part under the video's current time in two (then change one half's
+  language); **Merge** joins a part into its neighbour. Parts can't be shorter than 0.5 s.
+- `PUT /api/projects/{id}/analysis/layout` takes the whole list `[{start, end, lang, selected}]`.
+
 ## Dubbing only some languages
 
 After Transcribe, tick which languages (or individual ranges) to dub under the

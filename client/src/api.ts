@@ -119,6 +119,8 @@ export const api = {
     request<{ status: string }>(`/api/projects/${id}/transcribe`, json('POST', opts)),
   editRanges: (id: string, edits: { id: string; lang?: string; selected?: boolean }[]) =>
     request<Analysis>(`/api/projects/${id}/analysis/ranges`, json('PUT', edits)),
+  editLayout: (id: string, ranges: { start: number; end: number; lang: string; selected: boolean }[]) =>
+    request<Analysis>(`/api/projects/${id}/analysis/layout`, json('PUT', ranges)),
   convert: (id: string) =>
     request<{ job_id: string; status: string }>(`/api/projects/${id}/convert`, { method: 'POST' }),
 };

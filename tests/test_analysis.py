@@ -653,3 +653,38 @@ def test_project_list_shows_transcript_and_dub_state(client, tiny_video, monkeyp
     assert client.get(f"/api/projects/{pid}").json()["dub_status"] == "running"
     job.status = JobStatus.AWAITING_APPROVAL
     assert client.get(f"/api/projects/{pid}").json()["dub_status"] == "awaiting_approval"
+
+
+def test_layout_edit_moves_boundaries_and_regroups_segments(client, tiny_video):
+    pid = _project_with_video(client, tiny_video)
+    client.post(f"/api/projects/{pid}/analysis/import", json={"segments": DUBBING_SEGMENTS})
+    a = client.get(f"/api/projects/{pid}/analysis").json()
+    dur = a["duration"]
+    assert [r["lang"] for r in a["ranges"]] == ["ar", "ml"]
+    # move the boundary from ~17 s to 26 s (so the Malayalam "m1" segment at 24.5-25.64 is Arabic now)
+    new = [{"start": 0, "end": 26, "lang": "ar", "selected": True},
+           {"start": 26, "end": dur, "lang": "ml", "selected": False}]
+    r = client.put(f"/api/projects/{pid}/analysis/layout", json=new)
+    assert r.status_code == 200
+    a = r.json()
+    assert [(x["id"], x["lang"], x["start"], x["end"], x["selected"]) for x in a["ranges"]] == [
+        ("r0", "ar", 0, 26, True), ("r1", "ml", 26, dur, False)]
+    assert a["ranges"][0]["segment_ids"] == ["a1", "a2", "m1"]
+    assert {s["id"]: s["lang"] for s in a["segments"]} == {"a1": "ar", "a2": "ar", "m1": "ar", "m2": "ml"}
+    assert client.get(f"/api/projects/{pid}/analysis").json()["ranges"][1]["selected"] is False  # saved
+
+
+def test_layout_edit_split_and_validation(client, tiny_video):
+    pid = _project_with_video(client, tiny_video)
+    assert client.put(f"/api/projects/{pid}/analysis/layout", json=[]).status_code == 409  # nothing yet
+    client.post(f"/api/projects/{pid}/analysis/import", json={"segments": DUBBING_SEGMENTS})
+    dur = client.get(f"/api/projects/{pid}/analysis").json()["duration"]
+    put = lambda body: client.put(f"/api/projects/{pid}/analysis/layout", json=body)
+    split = [{"start": 0, "end": 10, "lang": "ar"}, {"start": 10, "end": 20, "lang": "ml"}, {"start": 20, "end": dur, "lang": "ar"}]
+    assert put(split).status_code == 200
+    assert put([]).status_code == 400
+    assert put([{"start": 0, "end": 10, "lang": "ar"}, {"start": 9, "end": dur, "lang": "ml"}]).status_code == 400   # overlap
+    assert put([{"start": 0, "end": 0.1, "lang": "ar"}]).status_code == 400                                          # too short
+    assert put([{"start": 0, "end": dur + 100, "lang": "ar"}]).status_code == 400                                    # past the video
+    assert put([{"start": 0, "end": 10, "lang": " "}]).status_code == 400
+    assert [r["lang"] for r in client.get(f"/api/projects/{pid}/analysis").json()["ranges"]] == ["ar", "ml", "ar"]   # bad ones changed nothing

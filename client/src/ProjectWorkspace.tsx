@@ -216,12 +216,50 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
   const [duration, setDuration] = useState<number | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const videoRef = useRef<HTMLVideoElement>(null);
+  // Unticked stretches that playback jumps over (set by the language timeline).
+  const skipRef = useRef<{ start: number; end: number }[]>([]);
   const playerRef = useRef<HTMLDivElement>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
   const [panel, setPanel] = useState<null | 'replace' | 'trim'>(null);
   const [playing, setPlaying] = useState(false);
   const [rate, setRate] = useState(1);
   const [muted, setMuted] = useState(false);
+
+  // While playing, jump over unticked ranges. Checked every frame: the video's own
+  // time updates arrive only about four times a second, which would let a bit of
+  // the skipped part through.
+  useEffect(() => {
+    if (!playing) return;
+    let raf = 0;
+    const step = () => {
+      const v = videoRef.current;
+      const ranges = skipRef.current;
+      if (v && ranges.length) {
+        const now = v.currentTime;
+        const hit = ranges.find((r) => now >= r.start && now < r.end);
+        if (hit) {
+          // Adjacent unticked ranges are one stretch: land after the last of them.
+          let t: number = hit.end;
+          for (let moved = true; moved; ) {
+            const from: number = t;
+            const next = ranges.find((r) => r.start <= from + 0.05 && r.end > from);
+            moved = !!next;
+            if (next) t = next.end;
+          }
+          if (Number.isFinite(v.duration) && t >= v.duration - 0.1) {
+            v.pause();
+            v.currentTime = v.duration;
+          } else {
+            v.currentTime = t;
+          }
+          setCurrentTime(v.currentTime);
+        }
+      }
+      raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [playing]);
 
   const seekTo = (t: number) => {
     const v = videoRef.current;
@@ -681,6 +719,7 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
             videoDuration={duration}
             onSeek={seekTo}
             onSelection={setSelection}
+            onSkipRanges={(r) => { skipRef.current = r; }}
             langName={nameOf}
             langOptions={SOURCE_LANGUAGES.filter((l) => l.code !== 'auto')}
             spokenLangs={project.spoken_langs ?? []}
