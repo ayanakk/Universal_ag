@@ -269,3 +269,29 @@ timestamps over the original audio (80 ms fades at the joins), and subtitle
 times are mapped back to the original timeline. Range edges sit in the middle
 of the pauses between segments, so cuts land in silence. If a time range
 ("Dub part of video") is also set, the ticked ranges are clipped to it.
+
+## Adding, trimming and replacing the video
+
+A project has one video. **Upload** a file or paste a **Link** (yt-dlp: YouTube
+and most video sites, up to 500 MB). A link is looked up first: it shows the
+title, total length and the resolutions on offer (with approximate sizes) so you can
+pick one. Tick "Save only part of the video" and drag the two handles along the bar
+(arrow keys nudge them; the total length is shown) to keep just that part; for an
+upload the preview player follows the handle and "Start here" / "End here" take its
+current time. After saving, **Trim video** (above the player) does the same on the
+saved video, and **Replace video** swaps
+it. Trimming deletes the cut parts from the project and clears the transcript and
+the "Dub part of video" range, since both refer to the old timeline. These are
+blocked while a dubbing job is running. "Dub part of video" is separate: it picks
+a section of the saved video to dub without changing the saved file.
+
+**Cancel** next to a running Transcribe stops it (the chunk being decoded
+finishes first) and brings back the previous transcript, if there was one.
+
+| Route | Purpose |
+| --- | --- |
+| `POST /api/projects/{id}/video` | Upload; optional form fields `start`, `end` (seconds). |
+| `POST /api/projects/{id}/video/url` | `{url, start?, end?, height?}` download and save (`height` caps the resolution). |
+| `POST /api/projects/{id}/video/url/info` | `{url}` title, duration and available `qualities`. |
+| `POST /api/projects/{id}/video/trim` | `{start?, end?}` trim the saved video. |
+| `POST /api/projects/{id}/transcribe/cancel` | Stop a running transcription. |

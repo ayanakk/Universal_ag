@@ -18,7 +18,7 @@ def client(tmp_path, monkeypatch):
     return TestClient(server.main.app)
 
 
-def test_project_lifecycle_persists(client, tmp_path):
+def test_project_lifecycle_persists(client, tmp_path, tiny_video):
     r = client.post("/api/projects", json={"name": "Demo", "description": "d", "target_langs": ["en", "hi"]})
     assert r.status_code == 200
     pid = r.json()["id"]
@@ -27,9 +27,9 @@ def test_project_lifecycle_persists(client, tmp_path):
     # convert without a video is rejected
     assert client.post(f"/api/projects/{pid}/convert").status_code == 400
 
-    r = client.post(f"/api/projects/{pid}/video", files={"video": ("clip.mp4", io.BytesIO(b"vid"), "video/mp4")})
-    assert r.status_code == 200 and r.json()["has_video"] and r.json()["video_size"] == 3
-    assert client.get(f"/api/projects/{pid}/video").content == b"vid"
+    r = client.post(f"/api/projects/{pid}/video", files={"video": ("clip.mp4", io.BytesIO(tiny_video), "video/mp4")})
+    assert r.status_code == 200 and r.json()["has_video"] and r.json()["video_size"] == len(tiny_video)
+    assert client.get(f"/api/projects/{pid}/video").content[:4] == tiny_video[:4]
 
     r = client.post(f"/api/projects/{pid}/video", files={"video": ("a.txt", io.BytesIO(b"x"), "text/plain")})
     assert r.status_code == 400

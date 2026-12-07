@@ -1254,9 +1254,6 @@ button:disabled {
   white-space: nowrap;
 }
 
-.player-info .again {
-  margin-left: auto;
-}
 
 /* Language timeline directly under the player. */
 .timeline-bar {
@@ -1459,3 +1456,58 @@ button:disabled {
 .timeline-range input[type='checkbox'] {
   margin: 0;
 }
+
+/* Adding / trimming a video. */
+.addvideo {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  background: var(--panel);
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+}
+
+.addvideo-staged {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.addvideo-staged video {
+  width: 100%;
+  max-height: 300px;
+  background: #000;
+  border-radius: 3px;
+}
+
+.linkish {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: var(--signal);
+  cursor: pointer;
+}
+
+.player-info .again {
+  color: #e6e8e3;
+  border-color: rgba(255, 255, 255, 0.35);
+  padding: 6px 12px;
+}
+
+.player-info .again:hover {
+  background: #e6e8e3;
+  color: var(--ink);
+}
+
+.trimbar { display: flex; flex-direction: column; gap: 10px; }
+.trimbar-times { display: flex; justify-content: space-between; gap: 12px; font-family: var(--mono); font-size: 12px; color: var(--ink-mute); }
+.trimbar-times b { color: var(--ink); }
+.trimbar-track { position: relative; height: 34px; margin: 0 9px; background: var(--paper); border: 1px solid var(--rule); border-radius: 4px; touch-action: none; }
+.trimbar-keep { position: absolute; top: 0; bottom: 0; background: var(--signal-wash); border-top: 2px solid var(--signal); border-bottom: 2px solid var(--signal); }
+.trimbar-handle { position: absolute; top: -5px; bottom: -5px; width: 18px; margin-left: -9px; background: var(--signal); border-radius: 4px; cursor: ew-resize; touch-action: none; }
+.trimbar-handle::after { content: ''; position: absolute; left: 7px; right: 7px; top: 11px; bottom: 11px; border-left: 1px solid #fff; border-right: 1px solid #fff; }
+.trimbar-handle:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.trimbar[data-disabled='yes'] { opacity: 0.6; }
+.trimbar-now { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

@@ -26,7 +26,73 @@ class DownloadResult:
     platform: str
 
 
-def download_video(url: str, output_dir: str) -> DownloadResult:
+class DownloadCancelled(Exception):
+    pass
+
+
+@dataclass
+class VideoInfo:
+    title: str
+    duration: Optional[float]
+    platform: str
+    # Available heights, best first, each with an approximate size in bytes.
+    qualities: list[dict]
+
+
+def _approx_size(fmt: dict) -> Optional[int]:
+    return fmt.get("filesize") or fmt.get("filesize_approx")
+
+
+def parse_info(info: dict) -> VideoInfo:
+    """Boil yt-dlp's info dict down to what the picker needs."""
+    formats = info.get("formats") or []
+    best_audio = max(
+        (_approx_size(f) or 0
+         for f in formats
+         if f.get("vcodec") in (None, "none") and f.get("acodec") not in (None, "none")),
+        default=0,
+    )
+    by_height: dict[int, int] = {}
+    for f in formats:
+        h = f.get("height")
+        if not h or f.get("vcodec") in (None, "none"):
+            continue
+        size = _approx_size(f) or 0
+        # A video-only stream needs audio added; a muxed one already has it.
+        if f.get("acodec") in (None, "none"):
+            size += best_audio
+        by_height[h] = max(by_height.get(h, 0), size)
+    qualities = [
+        {"height": h, "size": by_height[h] or None} for h in sorted(by_height, reverse=True)
+    ]
+    return VideoInfo(
+        title=info.get("title") or "video",
+        duration=info.get("duration"),
+        platform=info.get("extractor_key") or info.get("extractor") or "unknown",
+        qualities=qualities,
+    )
+
+
+def get_video_info(url: str) -> VideoInfo:
+    """Look a link up without downloading it."""
+    if not url or not url.strip():
+        raise ValueError("URL cannot be empty")
+    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 30}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        try:
+            info = ydl.extract_info(url, download=False)
+        except yt_dlp.utils.DownloadError as exc:
+            raise RuntimeError(
+                "Could not fetch video info — the URL may be invalid, private, "
+                f"or from an unsupported platform. ({exc})"
+            ) from exc
+    if info is None:
+        raise RuntimeError("yt-dlp returned no info for this URL")
+    return parse_info(info)
+
+
+def download_video(url: str, output_dir: str, max_height: Optional[int] = None,
+                   should_stop=None) -> DownloadResult:
     """Download a video from *url* into *output_dir*.
 
     Returns a :class:`DownloadResult` with the local path, title, duration,
@@ -67,8 +133,9 @@ def download_video(url: str, output_dir: str) -> DownloadResult:
     # Second pass: download with format selection.
     output_template = os.path.join(output_dir, "url_source.%(ext)s")
 
+    cap = max_height or 1080
     ydl_opts_download: dict = {
-        "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+        "format": f"bestvideo[height<={cap}]+bestaudio/best[height<={cap}]/best",
         "merge_output_format": "mp4",
         "outtmpl": output_template,
         "quiet": True,
@@ -79,11 +146,20 @@ def download_video(url: str, output_dir: str) -> DownloadResult:
         "socket_timeout": 30,
         "retries": 3,
     }
+    if should_stop is not None:
+        def _hook(_d):
+            if should_stop():
+                raise DownloadCancelled()
+        ydl_opts_download["progress_hooks"] = [_hook]
 
     with yt_dlp.YoutubeDL(ydl_opts_download) as ydl:
         try:
             ydl.download([url])
+        except DownloadCancelled:
+            raise
         except yt_dlp.utils.DownloadError as exc:
+            if should_stop is not None and should_stop():
+                raise DownloadCancelled() from exc
             raise RuntimeError(f"Download failed: {exc}") from exc
 
     # yt-dlp may merge into mp4; find the actual output file.

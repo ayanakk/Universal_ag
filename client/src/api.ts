@@ -42,6 +42,16 @@ export type LangRange = {
   selected: boolean;
 };
 
+/** Seconds. Omitted fields mean "from the start" / "to the end". */
+export type UrlInfo = {
+  title: string;
+  duration: number | null;
+  platform: string;
+  qualities: { height: number; size: number | null }[];
+};
+
+export type VideoRange = { start?: number; end?: number };
+
 export type Analysis =
   | { status: 'none' }
   | { status: 'running'; error?: null }
@@ -75,11 +85,24 @@ export const api = {
   updateProject: (id: string, body: ProjectSettings) =>
     request<Project>(`/api/projects/${id}`, json('PATCH', body)),
   deleteProject: (id: string) => request<{ message: string }>(`/api/projects/${id}`, { method: 'DELETE' }),
-  uploadVideo: (id: string, file: File) => {
+  uploadVideo: (id: string, file: File, range?: VideoRange) => {
     const fd = new FormData();
     fd.append('video', file);
+    if (range?.start !== undefined) fd.append('start', String(range.start));
+    if (range?.end !== undefined) fd.append('end', String(range.end));
     return request<Project>(`/api/projects/${id}/video`, { method: 'POST', body: fd });
   },
+  addVideoFromUrl: (id: string, url: string, range?: VideoRange, height?: number, signal?: AbortSignal) =>
+    request<Project>(`/api/projects/${id}/video/url`, {
+      ...json('POST', { url, ...range, ...(height ? { height } : {}) }),
+      signal,
+    }),
+  videoUrlInfo: (id: string, url: string) =>
+    request<UrlInfo>(`/api/projects/${id}/video/url/info`, json('POST', { url })),
+  trimVideo: (id: string, range: VideoRange) =>
+    request<Project>(`/api/projects/${id}/video/trim`, json('POST', range)),
+  cancelTranscribe: (id: string) =>
+    request<Analysis>(`/api/projects/${id}/transcribe/cancel`, { method: 'POST' }),
   getAnalysis: (id: string) => request<Analysis>(`/api/projects/${id}/analysis`),
   transcribe: (id: string) =>
     request<{ status: string }>(`/api/projects/${id}/transcribe`, { method: 'POST' }),

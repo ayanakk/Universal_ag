@@ -209,21 +209,21 @@ MIXED = [
 ]
 
 
-def _ready_project(client, pr, monkeypatch):
+def _ready_project(client, pr, monkeypatch, video):
     import io
     ran = []
     async def fake_run(job_id): ran.append(job_id)
     monkeypatch.setattr(pr, "run_pipeline", fake_run)
     c = client
     pid = c.post("/api/projects", json={"name": "P"}).json()["id"]
-    c.post(f"/api/projects/{pid}/video", files={"video": ("c.mp4", io.BytesIO(b"v"), "video/mp4")})
+    c.post(f"/api/projects/{pid}/video", files={"video": ("c.mp4", io.BytesIO(video), "video/mp4")})
     c.post(f"/api/projects/{pid}/analysis/import", json=MIXED)
     return pid, ran
 
 
-def test_convert_with_a_subset_dubs_only_those_ranges(client, monkeypatch):
+def test_convert_with_a_subset_dubs_only_those_ranges(client, monkeypatch, tiny_video):
     c, pr = client
-    pid, ran = _ready_project(c, pr, monkeypatch)
+    pid, ran = _ready_project(c, pr, monkeypatch, tiny_video)
     c.put(f"/api/projects/{pid}/analysis/ranges", json=[{"id": "r0", "selected": False}])  # skip Arabic
     r = c.post(f"/api/projects/{pid}/convert")
     assert r.status_code == 200
@@ -231,28 +231,28 @@ def test_convert_with_a_subset_dubs_only_those_ranges(client, monkeypatch):
     assert [(d.lang, round(d.start, 2), round(d.end, 2)) for d in job.dub_ranges] == [("ml", 5.0, 10.0)]
 
 
-def test_convert_with_everything_ticked_dubs_the_whole_video(client, monkeypatch):
+def test_convert_with_everything_ticked_dubs_the_whole_video(client, monkeypatch, tiny_video):
     c, pr = client
-    pid, _ = _ready_project(c, pr, monkeypatch)
+    pid, _ = _ready_project(c, pr, monkeypatch, tiny_video)
     job = pr.get_job(c.post(f"/api/projects/{pid}/convert").json()["job_id"])
     assert job.dub_ranges is None  # exactly the old behaviour
 
 
-def test_convert_with_nothing_ticked_is_rejected(client, monkeypatch):
+def test_convert_with_nothing_ticked_is_rejected(client, monkeypatch, tiny_video):
     c, pr = client
-    pid, _ = _ready_project(c, pr, monkeypatch)
+    pid, _ = _ready_project(c, pr, monkeypatch, tiny_video)
     c.put(f"/api/projects/{pid}/analysis/ranges",
           json=[{"id": "r0", "selected": False}, {"id": "r1", "selected": False}])
     r = c.post(f"/api/projects/{pid}/convert")
     assert r.status_code == 400 and "at least one" in r.json()["error"]
 
 
-def test_convert_without_a_transcript_is_unchanged(client, monkeypatch):
+def test_convert_without_a_transcript_is_unchanged(client, monkeypatch, tiny_video):
     import io
     c, pr = client
     async def fake_run(job_id): pass
     monkeypatch.setattr(pr, "run_pipeline", fake_run)
     pid = c.post("/api/projects", json={"name": "P"}).json()["id"]
-    c.post(f"/api/projects/{pid}/video", files={"video": ("c.mp4", io.BytesIO(b"v"), "video/mp4")})
+    c.post(f"/api/projects/{pid}/video", files={"video": ("c.mp4", io.BytesIO(tiny_video), "video/mp4")})
     job = pr.get_job(c.post(f"/api/projects/{pid}/convert").json()["job_id"])
     assert job.dub_ranges is None

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
+import threading
 import uuid
 from datetime import datetime
 from typing import Any, Optional
 
-from fastapi import APIRouter, Body, BackgroundTasks, File, UploadFile
+from fastapi import APIRouter, Request, Body, BackgroundTasks, File, Form, UploadFile
 from pydantic import BaseModel
 from fastapi.responses import FileResponse, JSONResponse
 
@@ -23,7 +25,9 @@ from server.models import (
     TranscriptSegment,
 )
 from server.services import langdetect, whisper_stt
-from server.services.ffmpeg_utils import extract_audio_wav, get_video_duration
+from server.services import ranges as rng
+from server.services.ffmpeg_utils import extract_audio_wav, get_video_duration, trim_video
+from server.services.ytdlp import DownloadCancelled, download_video, get_video_info
 from server.routes import MAX_TARGET_LANGS
 from server.services.pipeline import create_job, get_job, run_pipeline
 
@@ -150,44 +154,230 @@ async def delete_project(project_id: str):
     return {"message": "Project deleted"}
 
 
-@router.post("/{project_id}/video", response_model=ProjectResponse)
-async def upload_video(project_id: str, video: UploadFile = File(...)):
-    """Attach the project's video, replacing any earlier one."""
+class TrimRange(BaseModel):
+    start: Optional[float] = None
+    end: Optional[float] = None
+
+
+class VideoUrlBody(BaseModel):
+    url: str
+    start: Optional[float] = None
+    end: Optional[float] = None
+    height: Optional[int] = None  # tallest picture to download, e.g. 720
+
+
+class VideoUrlInfoBody(BaseModel):
+    url: str
+
+
+_END_SLACK = 0.05  # an end this close to the video's end means "to the end"
+
+
+def _check_trim(
+    start: Optional[float], end: Optional[float], duration: float
+) -> tuple[Optional[tuple[float, Optional[float]]], Optional[str]]:
+    """Validate a part-of-the-video request against the video's length.
+
+    Returns ``(None, None)`` when the whole video is wanted (nothing to cut),
+    ``((start, end_or_None), None)`` for a real trim, or ``(None, message)``.
+    """
+    s = 0.0 if start is None else start
+    if s < 0:
+        return None, "Start must be 0 or more"
+    if end is not None and end <= s:
+        return None, "End must come after start"
+    if s >= duration - _END_SLACK:
+        return None, f"Start must be before the end of the video ({duration:.1f}s)"
+    e = None if end is None or end >= duration - _END_SLACK else end
+    if s <= 0 and e is None:
+        return None, None
+    if (e if e is not None else duration) - s < rng.MIN_RANGE_S:
+        return None, "The selected part is too short"
+    return (s, e), None
+
+
+def _clear_old_sources(pdir: str, keep: str) -> None:
+    for name in os.listdir(pdir):
+        path = os.path.join(pdir, name)
+        if name.startswith("source.") and path != keep and os.path.isfile(path):
+            os.remove(path)
+
+
+async def _install_video(
+    project: dict[str, Any],
+    src: str,
+    tmpdir: str,
+    filename: str,
+    source_url: Optional[str],
+    start: Optional[float],
+    end: Optional[float],
+):
+    """Make *src* the project's one video, trimmed first if a part was asked for.
+
+    Returns the updated project dict, or a JSONResponse on a bad request. The
+    new file is built beside the old one and swapped in, so a failure keeps the
+    existing video. Anything tied to the old video's timeline (transcript,
+    "dub part of video" range) is cleared.
+    """
+    try:
+        duration = await get_video_duration(src)
+    except Exception:
+        return _error(400, "Could not read this as a video file")
+    trim, err = _check_trim(start, end, duration)
+    if err:
+        return _error(400, err)
+
+    staged, ext = src, os.path.splitext(src)[1].lower()
+    if trim:
+        staged = await trim_video(src, tmpdir, trim[0], trim[1])
+        ext = ".mp4"
+
+    pdir = paths.project_dir(project["id"])
+    dest = os.path.join(pdir, f"source{ext}")
+    os.replace(staged, dest)
+    _clear_old_sources(pdir, dest)
+    return db.update_project(
+        project["id"],
+        video_filename=os.path.basename(filename) or f"source{ext}",
+        video_path=dest,
+        video_size=os.path.getsize(dest),
+        source_url=source_url,
+        analysis=None,
+        start_time=None,
+        end_time=None,
+    )
+
+
+def _new_tmpdir(project_id: str) -> str:
+    tmpdir = os.path.join(paths.project_dir(project_id), f".tmp-{uuid.uuid4().hex}")
+    os.makedirs(tmpdir, exist_ok=True)
+    return tmpdir
+
+
+def _video_guard(project_id: str):
+    """(project, None) if the video may change, else (None, error response)."""
     project = db.get_project(project_id)
     if not project:
-        return _error(404, "Project not found")
+        return None, _error(404, "Project not found")
     if _job_is_active(project["last_job_id"]):
-        return _error(409, "A dubbing job is still running; cancel it first")
+        return None, _error(409, "A dubbing job is still running; cancel it first")
+    return project, None
 
+
+@router.post("/{project_id}/video", response_model=ProjectResponse)
+async def upload_video(
+    project_id: str,
+    video: UploadFile = File(...),
+    start: Optional[float] = Form(None),
+    end: Optional[float] = Form(None),
+):
+    """Attach the project's video, replacing any earlier one.
+
+    ``start`` / ``end`` (seconds) save only that part of the upload.
+    """
+    project, bad = _video_guard(project_id)
+    if bad:
+        return bad
     ext = os.path.splitext(video.filename or "")[1].lower()
     if ext not in ALLOWED_EXTS:
         return _error(400, "Only video files are allowed (mp4, mov, avi, mkv, webm)")
 
-    pdir = paths.project_dir(project_id)
-    os.makedirs(pdir, exist_ok=True)
-    dest = os.path.join(pdir, f"source{ext}")
-    # Write beside the target and swap in, so a failed upload keeps the old video.
-    tmp = os.path.join(pdir, f".upload-{uuid.uuid4().hex}{ext}")
+    tmpdir = _new_tmpdir(project_id)
     try:
-        with open(tmp, "wb") as f:
+        src = os.path.join(tmpdir, f"upload{ext}")
+        with open(src, "wb") as f:
             shutil.copyfileobj(video.file, f)
-        old = project["video_path"]
-        os.replace(tmp, dest)
+        result = await _install_video(
+            project, src, tmpdir, video.filename or f"source{ext}", None, start, end
+        )
     finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-    if old and old != dest and os.path.isfile(old):
-        os.remove(old)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    return result if isinstance(result, JSONResponse) else _to_response(result)
 
-    updated = db.update_project(
-        project_id,
-        video_filename=os.path.basename(video.filename or f"source{ext}"),
-        video_path=dest,
-        video_size=os.path.getsize(dest),
-        source_url=None,
-        analysis=None,  # a transcript of the old video no longer applies
-    )
-    return _to_response(updated)  # type: ignore[arg-type]
+
+@router.post("/{project_id}/video/url/info")
+async def video_url_info(project_id: str, body: VideoUrlInfoBody):
+    """Look a link up: title, length and the resolutions it offers."""
+    if not db.get_project(project_id):
+        return _error(404, "Project not found")
+    url = body.url.strip()
+    if not url.lower().startswith(("http://", "https://")):
+        return _error(400, "Enter a full link starting with http:// or https://")
+    try:
+        got = await asyncio.to_thread(get_video_info, url)
+    except Exception as exc:
+        return _error(400, str(exc) or "Could not read that link")
+    return {
+        "title": got.title,
+        "duration": got.duration,
+        "platform": got.platform,
+        "qualities": got.qualities,
+    }
+
+
+@router.post("/{project_id}/video/url", response_model=ProjectResponse)
+async def add_video_from_url(project_id: str, body: VideoUrlBody, request: Request):
+    """Download a video from a link and save it as the project's video."""
+    project, bad = _video_guard(project_id)
+    if bad:
+        return bad
+    url = body.url.strip()
+    if not url.lower().startswith(("http://", "https://")):
+        return _error(400, "Enter a full link starting with http:// or https://")
+
+    tmpdir = _new_tmpdir(project_id)
+    try:
+        try:
+            stop = threading.Event()
+            task = asyncio.create_task(asyncio.to_thread(
+                download_video, url, os.path.join(tmpdir, "dl"), body.height, stop.is_set))
+            try:
+                # Cancel in the browser drops the connection; stop the download then.
+                while not task.done():
+                    await asyncio.wait({task}, timeout=0.5)
+                    if not task.done() and await request.is_disconnected():
+                        stop.set()
+                        break
+                got = await task
+            except DownloadCancelled:
+                return _error(499, "Download cancelled")
+        except Exception as exc:
+            return _error(400, str(exc) or "Download failed")
+        name = f"{got.title}{os.path.splitext(got.path)[1]}"
+        result = await _install_video(project, got.path, tmpdir, name, url, body.start, body.end)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    return result if isinstance(result, JSONResponse) else _to_response(result)
+
+
+@router.post("/{project_id}/video/trim", response_model=ProjectResponse)
+async def trim_saved_video(project_id: str, body: TrimRange):
+    """Keep only a part of the saved video. This replaces the saved file."""
+    project, bad = _video_guard(project_id)
+    if bad:
+        return bad
+    path = project["video_path"]
+    if not (path and os.path.isfile(path)):
+        return _error(400, "Add a video to this project first")
+
+    tmpdir = _new_tmpdir(project_id)
+    try:
+        try:
+            duration = await get_video_duration(path)
+        except Exception:
+            return _error(400, "Could not read the saved video")
+        trim, err = _check_trim(body.start, body.end, duration)
+        if err:
+            return _error(400, err)
+        if trim is None:
+            return _error(400, "That is the whole video — nothing to trim")
+        result = await _install_video(
+            project, path, tmpdir, project["video_filename"] or "source.mp4", project["source_url"],
+            body.start, body.end,
+        )
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    return result if isinstance(result, JSONResponse) else _to_response(result)
 
 
 @router.get("/{project_id}/video")
@@ -283,25 +473,41 @@ def _build_analysis(
     }
 
 
-async def _run_transcribe(project_id: str) -> None:
+# Which transcription run is current for each project. Cancelling just forgets
+# the run: the worker notices between chunks, stops, and its result is dropped.
+_runs: dict[str, str] = {}
+
+
+async def _run_transcribe(project_id: str, run_id: str) -> None:
     """Background task: audio -> Whisper -> labelled segments -> saved ranges."""
-    wav = os.path.join(paths.project_dir(project_id), "audio_16k.wav")
+
+    def current() -> bool:
+        return _runs.get(project_id) == run_id
+
+    wav = os.path.join(paths.project_dir(project_id), f"audio_{run_id[:8]}.wav")
+    analysis = None
     try:
         project = db.get_project(project_id)
         if not project or not project["video_path"]:
             raise RuntimeError("Project has no video")
         duration = await get_video_duration(project["video_path"])
         await extract_audio_wav(project["video_path"], wav)
-        segments = await whisper_stt.transcribe(wav)
+        if not current():
+            return
+        segments = await whisper_stt.transcribe(wav, should_stop=lambda: not current())
         analysis = _build_analysis(segments, duration, "whisper")
+    except whisper_stt.TranscribeCancelled:
+        return
     except Exception as exc:
         print(f"[{project_id}] Transcription failed: {exc!r}")
         analysis = {"status": "failed", "error": str(exc) or repr(exc), "updated_at": _now()}
     finally:
         if os.path.exists(wav):
             os.remove(wav)
-    if db.get_project(project_id):  # the project may have been deleted meanwhile
+    # Drop the result if the run was cancelled or replaced, or the project is gone.
+    if current() and db.get_project(project_id):
         db.update_project(project_id, analysis=analysis)
+        _runs.pop(project_id, None)
 
 
 @router.post("/{project_id}/transcribe")
@@ -312,14 +518,35 @@ async def transcribe_project(project_id: str, background_tasks: BackgroundTasks)
         return _error(404, "Project not found")
     if not (project["video_path"] and os.path.isfile(project["video_path"])):
         return _error(400, "Add a video to this project first")
-    if (project["analysis"] or {}).get("status") == "running":
+    current = project["analysis"] or {}
+    if current.get("status") == "running":
         return _error(409, "Transcription is already running")
 
+    run_id = uuid.uuid4().hex
+    _runs[project_id] = run_id
+    # Keep a finished transcript aside so Cancel can bring it back.
+    previous = current if current.get("status") == "done" else None
     db.update_project(
-        project_id, analysis={"status": "running", "error": None, "updated_at": _now()}
+        project_id,
+        analysis={"status": "running", "error": None, "updated_at": _now(), "previous": previous},
     )
-    background_tasks.add_task(_run_transcribe, project_id)
+    background_tasks.add_task(_run_transcribe, project_id, run_id)
     return {"status": "running"}
+
+
+@router.post("/{project_id}/transcribe/cancel")
+async def cancel_transcribe(project_id: str):
+    """Stop a running transcription and restore what was there before."""
+    project = db.get_project(project_id)
+    if not project:
+        return _error(404, "Project not found")
+    current = project["analysis"] or {}
+    if current.get("status") != "running":
+        return current or {"status": "none"}  # nothing running: no-op
+    _runs.pop(project_id, None)
+    previous = current.get("previous")
+    db.update_project(project_id, analysis=previous)
+    return previous or {"status": "none"}
 
 
 @router.get("/{project_id}/analysis")
@@ -327,7 +554,8 @@ async def get_analysis(project_id: str):
     project = db.get_project(project_id)
     if not project:
         return _error(404, "Project not found")
-    return project["analysis"] or {"status": "none"}
+    analysis = project["analysis"] or {"status": "none"}
+    return {k: v for k, v in analysis.items() if k != "previous"}
 
 
 @router.post("/{project_id}/analysis/import")

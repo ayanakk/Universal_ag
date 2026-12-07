@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useCallback } from 'react';
 import type { Project } from './api';
 import { api } from './api';
 import LanguageTimeline, { type Selection } from './LanguageTimeline';
+import { AddVideo, TrimPanel } from './VideoPanels';
 
 
 type TranscriptSegment = {
@@ -216,6 +217,7 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
   const videoRef = useRef<HTMLVideoElement>(null);
   const playerRef = useRef<HTMLDivElement>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
+  const [panel, setPanel] = useState<null | 'replace' | 'trim'>(null);
   const [playing, setPlaying] = useState(false);
   const [rate, setRate] = useState(1);
   const [muted, setMuted] = useState(false);
@@ -361,37 +363,27 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
     setApproval(null);
   };
 
-  /** The video is saved to the project the moment it is chosen. */
-  const handleVideoSelect = async (file: File) => {
-    setUploading(true);
-    setError(null);
-    try {
-      const updated = await api.uploadVideo(project.id, file);
-      onProjectChange(updated);
-      setVideoPreview(`/api/projects/${project.id}/video?v=${Date.now()}`);
-      setVideoMeta({ name: updated.video_filename ?? file.name, size: updated.video_size ?? file.size });
-      setDuration(null);
-      clearJobView();
-    } catch (err: any) {
-      setError(err.message || 'Video upload failed');
-    } finally {
-      setUploading(false);
-      if (videoInputRef.current) videoInputRef.current.value = '';
-    }
-  };
-
-  const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    setDragOver(false);
-    const file = e.dataTransfer.files[0];
-    if (file && file.type.startsWith('video/') && !uploading) {
-      handleVideoSelect(file);
-    }
-  };
-
-  const handleVideoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) handleVideoSelect(file);
+  /** A new, replaced or trimmed video was saved: reset everything tied to the old one. */
+  const onVideoChanged = (updated: Project) => {
+    onProjectChange(updated);
+    setVideoPreview(`/api/projects/${project.id}/video?v=${Date.now()}`);
+    setVideoMeta({ name: updated.video_filename ?? 'video', size: updated.video_size ?? 0 });
+    setDuration(null);
+    setCurrentTime(0);
+    clearJobView();
+    // The server clears the "dub part of video" range along with the old timeline.
+    setUseSection(false);
+    setStartTime('0');
+    setEndTime('');
+    savedKey.current = JSON.stringify({
+      source_lang: updated.source_lang,
+      target_langs: updated.target_langs,
+      subtitles: updated.subtitles,
+      output_type: updated.output_type,
+      start_time: updated.start_time,
+      end_time: updated.end_time,
+    });
+    setPanel(null);
   };
 
   const pollStatus = useCallback((id: string) => {
@@ -666,13 +658,19 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
       </header>
 
       <main className="workspace">
-        <input
-          ref={videoInputRef}
-          type="file"
-          accept="video/*"
-          onChange={handleVideoChange}
-          hidden
-        />
+        {videoPreview && panel === 'replace' && (
+          <AddVideo project={project} onAdded={onVideoChanged} onCancel={() => setPanel(null)} />
+        )}
+        {videoPreview && panel === 'trim' && (
+          <TrimPanel
+            project={project}
+            duration={duration}
+            getCurrent={() => videoRef.current?.currentTime ?? null}
+            onScrub={seekTo}
+            onTrimmed={onVideoChanged}
+            onClose={() => setPanel(null)}
+          />
+        )}
 
         {videoPreview ? (
           <LanguageTimeline
@@ -686,6 +684,25 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
             langOptions={SOURCE_LANGUAGES.filter((l) => l.code !== 'auto')}
             player={
               <div className="player" ref={playerRef}>
+                <div className="player-info">
+                  <b>{videoMeta?.name}</b>
+                  <span>
+                    {videoMeta && `${(videoMeta.size / (1024 * 1024)).toFixed(1)} MB`}
+                    {duration !== null && ` · ${formatClock(duration)}`}
+                  </span>
+                  {!isProcessing && (
+                    <span style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
+                      <button type="button" className="again"
+                        onClick={() => setPanel(panel === 'trim' ? null : 'trim')}>
+                        Trim video
+                      </button>
+                      <button type="button" className="again"
+                        onClick={() => setPanel(panel === 'replace' ? null : 'replace')}>
+                        Replace video
+                      </button>
+                    </span>
+                  )}
+                </div>
                 <video
                   ref={videoRef}
                   src={videoPreview}
@@ -729,44 +746,11 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
                   </button>
                   <button type="button" onClick={toggleFullscreen} title="Fullscreen (F)">⛶</button>
                 </div>
-                <div className="player-info">
-                  <b>{videoMeta?.name}</b>
-                  <span>
-                    {videoMeta && `${(videoMeta.size / (1024 * 1024)).toFixed(1)} MB`}
-                    {duration !== null && ` · ${formatClock(duration)}`}
-                  </span>
-                  {!isProcessing && (
-                    <button
-                      type="button"
-                      className="again"
-                      disabled={uploading}
-                      onClick={() => videoInputRef.current?.click()}
-                    >
-                      {uploading ? 'Uploading…' : 'Replace video'}
-                    </button>
-                  )}
-                </div>
               </div>
             }
           />
         ) : (
-                <button
-                  type="button"
-                  className={`dropzone ${dragOver ? 'over' : ''}`}
-                  onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-                  onDragLeave={() => setDragOver(false)}
-                  onDrop={handleDrop}
-                  onClick={() => videoInputRef.current?.click()}
-                >
-                  <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                    <polyline points="17 8 12 3 7 8" />
-                    <line x1="12" y1="3" x2="12" y2="15" />
-                  </svg>
-                  <strong>{uploading ? 'Uploading…' : 'Drop a video here'}</strong>
-                  <em>{uploading ? 'saving to this project' : 'or click to browse'}</em>
-                  <span className="filetypes">mp4 · mov · avi · mkv · webm</span>
-                </button>
+          <AddVideo project={project} onAdded={onVideoChanged} />
         )}
 
         {hasSource && (

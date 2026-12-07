@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
-from typing import Optional
+from typing import Callable, Optional
 
 from server.models import TranscriptSegment
 
@@ -22,6 +22,10 @@ SAMPLE_RATE = 16000
 
 _model = None
 _model_name: Optional[str] = None
+
+
+class TranscribeCancelled(Exception):
+    """Raised between chunks when the caller asked to stop."""
 
 
 def _load_model():
@@ -82,7 +86,9 @@ def plan_chunks(
 
 
 def _transcribe_blocking(
-    wav_path: str, allowed_langs: Optional[list[str]]
+    wav_path: str,
+    allowed_langs: Optional[list[str]],
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> list[TranscriptSegment]:
     from faster_whisper.vad import VadOptions, get_speech_timestamps
 
@@ -94,6 +100,8 @@ def _transcribe_blocking(
 
     segments: list[TranscriptSegment] = []
     for c_start, c_end in plan_chunks(speech):
+        if should_stop and should_stop():
+            raise TranscribeCancelled()
         chunk = audio[int(c_start * SAMPLE_RATE) : int(c_end * SAMPLE_RATE)]
         lang, _prob, probs = model.detect_language(chunk)
         if allowed_langs:
@@ -123,7 +131,13 @@ def _transcribe_blocking(
 
 
 async def transcribe(
-    wav_path: str, allowed_langs: Optional[list[str]] = None
+    wav_path: str,
+    allowed_langs: Optional[list[str]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> list[TranscriptSegment]:
-    """Transcribe a 16 kHz mono WAV into time-stamped, language-tagged segments."""
-    return await asyncio.to_thread(_transcribe_blocking, wav_path, allowed_langs)
+    """Transcribe a 16 kHz mono WAV into time-stamped, language-tagged segments.
+
+    ``should_stop`` is polled between chunks (a chunk already being decoded
+    finishes first); when it returns True, TranscribeCancelled is raised.
+    """
+    return await asyncio.to_thread(_transcribe_blocking, wav_path, allowed_langs, should_stop)

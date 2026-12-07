@@ -67,6 +67,19 @@ export default function LanguageTimeline({
     }
   };
 
+  const [cancelling, setCancelling] = useState(false);
+  const cancel = async () => {
+    setCancelling(true);
+    try {
+      setAnalysis(await api.cancelTranscribe(projectId));
+    } catch (e: any) {
+      setError(e.message);
+      load();
+    } finally {
+      setCancelling(false);
+    }
+  };
+
   const relabel = async (range: LangRange, lang: string) => {
     try {
       setAnalysis(await api.editRanges(projectId, [{ id: range.id, lang }]));
@@ -285,7 +298,14 @@ export default function LanguageTimeline({
                 {langs.map((l) => `${label(l)} ${clock(secondsOf(l))}`).join(' · ')}
               </span>
             )}
-            <span style={{ marginLeft: 'auto' }}>{transcribeButton}</span>
+            <span style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
+              {running && (
+                <button type="button" className="again" onClick={cancel} disabled={cancelling}>
+                  {cancelling ? 'Cancelling…' : 'Cancel'}
+                </button>
+              )}
+              {transcribeButton}
+            </span>
           </div>
 
           {error && <p className="readout bad">{error}</p>}

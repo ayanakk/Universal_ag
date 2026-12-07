@@ -89,9 +89,10 @@ def client(tmp_path, monkeypatch):
     return TestClient(server.main.app)
 
 
-def _project_with_video(client):
+def _project_with_video(client, video):
     pid = client.post("/api/projects", json={"name": "P"}).json()["id"]
-    client.post(f"/api/projects/{pid}/video", files={"video": ("c.mp4", io.BytesIO(b"v"), "video/mp4")})
+    r = client.post(f"/api/projects/{pid}/video", files={"video": ("c.mp4", io.BytesIO(video), "video/mp4")})
+    assert r.status_code == 200, r.text
     return pid
 
 
@@ -139,31 +140,31 @@ def test_edit_requires_analysis(client):
     assert client.put(f"/api/projects/{pid}/analysis/ranges", json=[]).status_code == 409
 
 
-def test_transcribe_runs_in_background_with_mocked_whisper(client, monkeypatch):
+def test_transcribe_runs_in_background_with_mocked_whisper(client, tiny_video, monkeypatch):
     import server.project_routes as pr
 
     async def fake_duration(path): return 30.0
     async def fake_extract(video, out):
         open(out, "wb").write(b"wav"); return out
-    async def fake_whisper(wav, allowed=None):
+    async def fake_whisper(wav, allowed=None, should_stop=None):
         return [TranscriptSegment(id="x1", start_s=0, end_s=2, source_text="بسم الله", lang="ar"),
                 TranscriptSegment(id="x2", start_s=3, end_s=5, source_text="കാരുണ്യവാനായ", lang="ml")]
     monkeypatch.setattr(pr, "get_video_duration", fake_duration)
     monkeypatch.setattr(pr, "extract_audio_wav", fake_extract)
     monkeypatch.setattr(pr.whisper_stt, "transcribe", fake_whisper)
 
-    pid = _project_with_video(client)
+    pid = _project_with_video(client, tiny_video)
     assert client.post(f"/api/projects/{pid}/transcribe").json() == {"status": "running"}
     a = client.get(f"/api/projects/{pid}/analysis").json()  # TestClient runs the task before returning
     assert a["status"] == "done" and a["source"] == "whisper" and a["duration"] == 30.0
     assert [r["lang"] for r in a["ranges"]] == ["ar", "ml"]
 
     # replacing the video discards the stale transcript
-    client.post(f"/api/projects/{pid}/video", files={"video": ("d.mp4", io.BytesIO(b"w"), "video/mp4")})
+    client.post(f"/api/projects/{pid}/video", files={"video": ("d.mp4", io.BytesIO(tiny_video), "video/mp4")})
     assert client.get(f"/api/projects/{pid}/analysis").json() == {"status": "none"}
 
 
-def test_transcribe_failure_is_reported_and_retryable(client, monkeypatch):
+def test_transcribe_failure_is_reported_and_retryable(client, tiny_video, monkeypatch):
     import server.project_routes as pr
 
     async def fake_duration(path): return 10.0
@@ -171,16 +172,16 @@ def test_transcribe_failure_is_reported_and_retryable(client, monkeypatch):
     monkeypatch.setattr(pr, "get_video_duration", fake_duration)
     monkeypatch.setattr(pr, "extract_audio_wav", boom)
 
-    pid = _project_with_video(client)
+    pid = _project_with_video(client, tiny_video)
     client.post(f"/api/projects/{pid}/transcribe")
     a = client.get(f"/api/projects/{pid}/analysis").json()
     assert a["status"] == "failed" and "no audio stream" in a["error"]
     assert client.post(f"/api/projects/{pid}/transcribe").status_code == 200  # retry allowed
 
 
-def test_running_guard_and_restart_recovery(client):
+def test_running_guard_and_restart_recovery(client, tiny_video):
     import server.db as db
-    pid = _project_with_video(client)
+    pid = _project_with_video(client, tiny_video)
     db.update_project(pid, analysis={"status": "running"})
     assert client.post(f"/api/projects/{pid}/transcribe").status_code == 409
     assert db.fail_interrupted_analyses() == 1
