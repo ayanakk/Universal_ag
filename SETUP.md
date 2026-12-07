@@ -288,6 +288,20 @@ project, and what gets dubbed follows the edited ranges):
   language); **Merge** joins a part into its neighbour. Parts can't be shorter than 0.5 s.
 - `PUT /api/projects/{id}/analysis/layout` takes the whole list `[{start, end, lang, selected}]`.
 
+### Skipping silence, cost per part, and undo
+
+- **Skip long silences** (on by default, remembered in the browser): inside the ticked parts,
+  pauses longer than 1.5 s are not sent for dubbing, and 0.4 s is kept around the speech. The
+  checkbox shows how much it saves. Speech is known from the transcript segments, so it works
+  with or without text. Gaps are cut out of the uploaded clip and the dubbed pieces go back at
+  their original times. Turn it off to send each part whole.
+  `GET /api/projects/{id}/dub-plan?skip_silence=true` returns the pieces and seconds;
+  `POST .../convert` takes `{"skip_silence": true}` (default false for API callers).
+- **Cost per part:** every part and language shows its credits and dollars for the chosen
+  dubbing model across all target languages (hover for how many).
+- **Undo / Redo** (buttons, Ctrl+Z, Ctrl+Shift+Z): moves, splits, merges and language changes
+  to the timeline, up to 50 steps. Ticking and the history reset when you transcribe again.
+
 ## Dubbing only some languages
 
 After Transcribe, tick which languages (or individual ranges) to dub under the

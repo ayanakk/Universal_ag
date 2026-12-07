@@ -99,3 +99,38 @@ def remap_segments(
         new_end = max(new_start, min(e, s + (seg.end_s - off)))
         out.append(seg.model_copy(update={"start_s": new_start, "end_s": new_end}))
     return out
+
+
+SILENCE_GAP_S = 1.5  # a pause longer than this inside a range is not dubbed
+SPEECH_PAD_S = 0.4  # kept on each side of speech so words are not clipped
+
+
+def speech_parts(
+    start: float,
+    end: float,
+    spans: Iterable[Range],
+    gap: float = SILENCE_GAP_S,
+    pad: float = SPEECH_PAD_S,
+) -> list[Range]:
+    """The pieces of ``[start, end]`` worth dubbing: its speech plus a little pad.
+
+    ``spans`` are known speech stretches (transcript segments). Those inside the
+    range whose gap to the next is at most ``gap`` seconds are one piece, so
+    ordinary pauses between sentences stay; longer silences are cut out. With no
+    speech known in the range, the whole range is kept.
+    """
+    inside = sorted(
+        (max(s, start), min(e, end))
+        for s, e in spans
+        if start <= (s + e) / 2 < end and min(e, end) > max(s, start)
+    )
+    if not inside:
+        return [(start, end)]
+    pieces: list[Range] = [inside[0]]
+    for s, e in inside[1:]:
+        if s - pieces[-1][1] <= gap:
+            pieces[-1] = (pieces[-1][0], max(pieces[-1][1], e))
+        else:
+            pieces.append((s, e))
+    padded = [(max(start, s - pad), min(end, e + pad)) for s, e in pieces]
+    return merge_adjacent(padded)

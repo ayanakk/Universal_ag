@@ -560,7 +560,7 @@ async def run_pipeline(job_id: str) -> None:
         )
         print(
             f"[{job_id}] Awaiting approval — estimated {estimated:,} credits, "
-            f"balance {remaining:,} remaining"
+            f"balance {f'{remaining:,}' if remaining is not None else 'unknown'} remaining"
         )
 
         event = asyncio.Event()

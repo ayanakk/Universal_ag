@@ -60,6 +60,13 @@ export type UrlInfo = {
   qualities: { height: number; size: number | null }[];
 };
 
+/** What would be sent for dubbing, per timeline range. */
+export type DubPlan = {
+  ranges: { id: string; lang: string; selected: boolean; start: number; end: number; parts: number[][]; seconds: number }[];
+  seconds: number; // ticked seconds, as planned
+  seconds_with_silence: number; // the same ticked ranges without cutting silence
+};
+
 export type VideoRange = { start?: number; end?: number };
 
 export type Analysis =
@@ -123,9 +130,13 @@ export const api = {
     request<Analysis>(`/api/projects/${id}/analysis/ranges`, json('PUT', edits)),
   editLayout: (id: string, ranges: { start: number; end: number; lang: string; selected: boolean }[]) =>
     request<Analysis>(`/api/projects/${id}/analysis/layout`, json('PUT', ranges)),
+  dubPlan: (id: string, skipSilence: boolean) =>
+    request<DubPlan>(`/api/projects/${id}/dub-plan?skip_silence=${skipSilence}`),
   /** `sampleS`: only dub the first N seconds, into the first target language (a cheap test). */
-  convert: (id: string, sampleS?: number) =>
+  convert: (id: string, sampleS?: number, skipSilence?: boolean) =>
     request<{ job_id: string; status: string }>(
       `/api/projects/${id}/convert`,
-      sampleS ? json('POST', { sample_s: sampleS }) : { method: 'POST' }),
+      sampleS || skipSilence
+        ? json('POST', { ...(sampleS ? { sample_s: sampleS } : {}), ...(skipSilence ? { skip_silence: true } : {}) })
+        : { method: 'POST' }),
 };

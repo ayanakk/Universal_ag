@@ -448,10 +448,42 @@ def _selected_ranges(analysis: Optional[dict]) -> Optional[list[DubRange]]:
     return [DubRange(start=r["start"], end=r["end"], lang=r.get("lang")) for r in chosen]
 
 
+def _plan(analysis: Optional[dict], skip_silence: bool) -> list[dict]:
+    """What would be dubbed, per timeline range: its parts and the seconds they add up to."""
+    out = []
+    spans = [(g["start_s"], g["end_s"]) for g in (analysis or {}).get("segments", [])]
+    for r in (analysis or {}).get("ranges", []):
+        parts = rng.speech_parts(r["start"], r["end"], spans) if skip_silence else [(r["start"], r["end"])]
+        out.append({
+            "id": r["id"], "lang": r["lang"], "selected": r.get("selected", True),
+            "start": r["start"], "end": r["end"],
+            "parts": [[round(a, 3), round(b, 3)] for a, b in parts],
+            "seconds": round(sum(b - a for a, b in parts), 2),
+        })
+    return out
+
+
+@router.get("/{project_id}/dub-plan")
+async def dub_plan(project_id: str, skip_silence: bool = False):
+    """The ranges that would be sent for dubbing, with and without the silence cut out."""
+    project = db.get_project(project_id)
+    if not project:
+        return _error(404, "Project not found")
+    a = project["analysis"]
+    if not a or a.get("status") != "done":
+        return {"ranges": [], "seconds": 0, "seconds_with_silence": 0}
+    plan = _plan(a, skip_silence)
+    full = _plan(a, False)
+    pick = lambda p: round(sum(r["seconds"] for r in p if r["selected"]), 2)
+    return {"ranges": plan, "seconds": pick(plan), "seconds_with_silence": pick(full)}
+
+
 class ConvertBody(BaseModel):
     # Dub only the first N seconds of what would be dubbed, into the first target
     # language: a cheap way to hear a result before paying for all of it.
     sample_s: Optional[float] = None
+    # Leave out long pauses inside the ticked ranges (saves billed minutes).
+    skip_silence: bool = False
 
 
 MAX_SAMPLE_S = 120.0
@@ -485,7 +517,14 @@ async def convert_project(
     if _job_is_active(project["last_job_id"]):
         return _error(409, "A dubbing job is already running for this project")
 
-    dub_ranges = _selected_ranges(project["analysis"])
+    skip_silence = bool(body and body.skip_silence)
+    if skip_silence and project["analysis"] and project["analysis"].get("status") == "done":
+        chosen = [r for r in _plan(project["analysis"], True) if r["selected"]]
+        dub_ranges = [DubRange(start=a, end=b, lang=r["lang"]) for r in chosen for a, b in r["parts"]]
+        if not chosen:
+            dub_ranges = []
+    else:
+        dub_ranges = _selected_ranges(project["analysis"])
     if dub_ranges == []:
         return _error(400, "Tick at least one language range to dub")
 

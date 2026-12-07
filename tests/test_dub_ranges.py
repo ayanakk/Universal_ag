@@ -432,3 +432,51 @@ def test_sample_takes_the_first_seconds_across_ranges():
     from server.project_routes import _sample_ranges
     got = _sample_ranges([DubRange(start=30, end=40), DubRange(start=2, end=6, lang="ml")], 6)
     assert [(r.start, r.end) for r in got] == [(2, 6), (30, 32)]
+
+
+# ---- skipping silence --------------------------------------------------------
+
+def test_speech_parts_keep_short_pauses_and_cut_long_silence():
+    from server.services.ranges import speech_parts
+    spans = [(2, 5), (5.8, 9), (20, 24), (40, 41)]      # 0.8 s pause kept; 11 s and 16 s silences cut
+    got = speech_parts(0, 45, spans)
+    assert got == [(1.6, 9.4), (19.6, 24.4), (39.6, 41.4)]
+    assert speech_parts(0, 45, []) == [(0, 45)]                       # no speech known: keep it all
+    assert speech_parts(10, 30, [(20, 24), (2, 5)]) == [(19.6, 24.4)]  # only speech inside the range counts
+    assert speech_parts(0, 10, [(0.1, 9.9)]) == [(0, 10)]             # padding never leaves the range
+
+
+def test_plan_route_and_convert_use_the_trimmed_ranges(client, tiny_video, monkeypatch):
+    c, pr = client
+    import io
+    import server.db as db
+    ran = []
+    async def fake_run(job_id): ran.append(job_id)
+    monkeypatch.setattr(pr, "run_pipeline", fake_run)
+    pid = c.post("/api/projects", json={"name": "P"}).json()["id"]
+    assert c.get(f"/api/projects/{pid}/dub-plan").json() == {"ranges": [], "seconds": 0, "seconds_with_silence": 0}
+    assert c.post(f"/api/projects/{pid}/video", files={"video": ("a.mp4", io.BytesIO(tiny_video), "video/mp4")}).status_code == 200
+    segs = [{"id": f"s{i}", "start_s": a, "end_s": b, "lang": l} for i, (a, b, l) in
+            enumerate([(0, 3, "ml"), (7, 8, "ml"), (9, 10, "ar")])]
+    ranges = [{"id": "r0", "lang": "ml", "start": 0, "end": 8.5, "segment_ids": [], "selected": True},
+              {"id": "r1", "lang": "ar", "start": 8.5, "end": 10, "segment_ids": [], "selected": False}]
+    db.update_project(pid, analysis={"status": "done", "duration": 10, "segments": segs, "ranges": ranges})
+
+    plan = c.get(f"/api/projects/{pid}/dub-plan", params={"skip_silence": "true"}).json()
+    assert plan["seconds_with_silence"] == 8.5
+    assert plan["ranges"][0]["parts"] == [[0.0, 3.4], [6.6, 8.4]]        # the 4 s of silence 3-7 is cut
+    assert plan["seconds"] == pytest.approx(3.4 + 1.8)
+    assert plan["ranges"][1]["selected"] is False
+
+    import server.services.pipeline as pl
+    r = c.post(f"/api/projects/{pid}/convert", json={"skip_silence": True})
+    job = pl.get_job(r.json()["job_id"])
+    assert [(d.start, d.end) for d in job.dub_ranges] == [(0.0, 3.4), (6.6, 8.4)]
+    job.status = JobStatus.COMPLETED
+    r = c.post(f"/api/projects/{pid}/convert")                            # default: whole range as before
+    job = pl.get_job(r.json()["job_id"])
+    assert [(d.start, d.end) for d in job.dub_ranges] == [(0.0, 8.5)]
+    job.status = JobStatus.COMPLETED
+    ranges[0]["selected"] = False
+    db.update_project(pid, analysis={"status": "done", "duration": 10, "segments": segs, "ranges": ranges})
+    assert c.post(f"/api/projects/{pid}/convert", json={"skip_silence": True}).status_code == 400  # nothing ticked

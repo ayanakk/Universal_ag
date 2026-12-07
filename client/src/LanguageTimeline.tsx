@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { api, type Analysis, type LangRange } from './api';
+import { api, type Analysis, type DubPlan, type LangRange } from './api';
 
 type Props = {
   projectId: string;
@@ -19,6 +19,10 @@ type Props = {
   onSelection?: (s: Selection | null) => void;
   /** Stretches the player should jump over (unticked ranges); empty when everything plays. */
   onSkipRanges?: (ranges: { start: number; end: number }[]) => void;
+  /** Price of one minute of dubbing into one language, for the cost tags. */
+  costPerMin: { credits: number; usd: number };
+  /** How many target languages each dubbed minute is billed for. */
+  targetCount: number;
 };
 
 export type Selection = {
@@ -26,6 +30,7 @@ export type Selection = {
   count: number; // ticked ranges
   total: number; // all ranges
   all: boolean; // everything ticked: the whole video is dubbed as before
+  skipSilence: boolean; // long pauses are cut out of the ticked ranges
 };
 
 /** ElevenLabs lists Scribe at about this price per hour of audio; plans differ, so it is an estimate. */
@@ -104,7 +109,7 @@ function AddLanguage({ options, disabled, onPick }: {
 }
 
 export default function LanguageTimeline({
-  projectId, currentTime, videoDuration, onSeek, langName, langOptions, spokenLangs, onSpokenChange, player, onSelection, onSkipRanges,
+  projectId, currentTime, videoDuration, onSeek, langName, langOptions, spokenLangs, onSpokenChange, player, onSelection, onSkipRanges, costPerMin, targetCount,
 }: Props) {
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -156,6 +161,8 @@ export default function LanguageTimeline({
 
   const start = async () => {
     setError(null);
+    setUndoStack([]);
+    setRedoStack([]);
     setAnalysis({ status: 'running' });
     try {
       await api.transcribe(projectId, {
@@ -180,7 +187,46 @@ export default function LanguageTimeline({
     }
   };
 
+  // ---- undo / redo of timeline edits (moves, splits, merges, relabels) ----
+  const [undoStack, setUndoStack] = useState<LangRange[][]>([]);
+  const [redoStack, setRedoStack] = useState<LangRange[][]>([]);
+  const remember = () => {
+    if (analysis?.status !== 'done') return;
+    const snapshot = analysis.ranges;
+    setUndoStack((u) => [...u.slice(-49), snapshot]);
+    setRedoStack([]);
+  };
+  const undo = () => {
+    if (analysis?.status !== 'done' || undoStack.length === 0) return;
+    const snapshot = undoStack[undoStack.length - 1];
+    setUndoStack((u) => u.slice(0, -1));
+    setRedoStack((r) => [...r, analysis.ranges]);
+    saveLayout(snapshot, false);
+  };
+  const redo = () => {
+    if (analysis?.status !== 'done' || redoStack.length === 0) return;
+    const snapshot = redoStack[redoStack.length - 1];
+    setRedoStack((r) => r.slice(0, -1));
+    setUndoStack((u) => [...u, analysis.ranges]);
+    saveLayout(snapshot, false);
+  };
+  const historyRef = useRef({ undo, redo });
+  historyRef.current = { undo, redo };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const k = e.key.toLowerCase();
+      if (k === 'z' && !e.shiftKey) { e.preventDefault(); historyRef.current.undo(); }
+      else if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); historyRef.current.redo(); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
   const relabel = async (range: LangRange, lang: string) => {
+    remember();
     try {
       setAnalysis(await api.editRanges(projectId, [{ id: range.id, lang }]));
     } catch (e: any) {
@@ -189,8 +235,9 @@ export default function LanguageTimeline({
   };
 
   // ---- editing the timeline: move a boundary, split at the playhead, merge ----
-  const saveLayout = async (ranges: LangRange[]) => {
+  const saveLayout = async (ranges: LangRange[], record = true) => {
     if (analysis?.status !== 'done') return;
+    if (record) remember();
     const prev = analysis;
     setAnalysis({ ...analysis, ranges }); // optimistic; rolled back if the save fails
     try {
@@ -278,16 +325,40 @@ export default function LanguageTimeline({
     }
   };
 
+  // What would really be sent for dubbing: the ticked ranges, with long silences cut out
+  // when that is on. The server works it out; until it answers, whole ranges are shown.
+  const [skipSilence, setSkipSilence] = useState(() => localStorage.getItem('skipSilence') !== 'no');
+  const [plan, setPlan] = useState<{ key: string; data: DubPlan } | null>(null);
+  const planKey =
+    analysis?.status === 'done'
+      ? `${skipSilence}|${analysis.ranges.map((r) => `${r.start}-${r.end}-${r.lang}-${r.selected}`).join(',')}`
+      : '';
+  useEffect(() => {
+    if (!planKey) return;
+    let live = true;
+    api.dubPlan(projectId, skipSilence).then((data) => { if (live) setPlan({ key: planKey, data }); }).catch(() => {});
+    return () => { live = false; };
+  }, [planKey, projectId, skipSilence]);
+  const planned = plan && plan.key === planKey ? plan.data : null;
+  const secsOf = (r: LangRange) => planned?.ranges.find((p) => p.start === r.start && p.end === r.end)?.seconds ?? r.end - r.start;
+  const cost = (seconds: number) => {
+    const minutes = (seconds / 60) * Math.max(1, targetCount);
+    return `~${Math.round(minutes * costPerMin.credits).toLocaleString()} credits · $${(minutes * costPerMin.usd).toFixed(2)}`;
+  };
+
   const selection: Selection | null =
     analysis?.status === 'done'
       ? {
-          seconds: analysis.ranges.filter((r) => r.selected).reduce((n, r) => n + (r.end - r.start), 0),
+          seconds: planned
+            ? planned.seconds
+            : analysis.ranges.filter((r) => r.selected).reduce((n, r) => n + (r.end - r.start), 0),
+          skipSilence,
           count: analysis.ranges.filter((r) => r.selected).length,
           total: analysis.ranges.length,
           all: analysis.ranges.every((r) => r.selected),
         }
       : null;
-  const selKey = selection ? `${selection.seconds.toFixed(3)}|${selection.count}|${selection.total}` : '';
+  const selKey = selection ? `${selection.seconds.toFixed(3)}|${selection.count}|${selection.total}|${selection.skipSilence}` : '';
   const reportRef = useRef(onSelection);
   reportRef.current = onSelection;
   useEffect(() => {
@@ -443,11 +514,22 @@ export default function LanguageTimeline({
                     <input type="checkbox" checked={on} onChange={(e) => tick(ids, e.target.checked)} />
                     <span>
                       <i className="dot" style={{ background: colorOf(l) }} />
-                      {label(l)} <em>{clock(secondsOf(l))}</em>
+                      {label(l)} <em>{clock(secondsOf(l))} · {cost(done.ranges.filter((r) => r.lang === l).reduce((n, r) => n + secsOf(r), 0))}</em>
                     </span>
                   </label>
                 );
               })}
+              <label className="check" title="Leave out pauses longer than 1.5 seconds inside the ticked parts, so you are not billed for silence">
+                <input type="checkbox" checked={skipSilence} onChange={(e) => {
+                  setSkipSilence(e.target.checked);
+                  localStorage.setItem('skipSilence', e.target.checked ? 'yes' : 'no');
+                }} />
+                <span>
+                  Skip long silences
+                  {skipSilence && planned && planned.seconds_with_silence > planned.seconds + 0.5 &&
+                    ` (saves ${clock(planned.seconds_with_silence - planned.seconds)})`}
+                </span>
+              </label>
               {selection && !selection.all && (
                 <label className="check" title="Skip the unticked parts while playing">
                   <input type="checkbox" checked={playTicked} onChange={(e) => {
@@ -458,14 +540,24 @@ export default function LanguageTimeline({
                 </label>
               )}
               {selection && (
-                <span className="readout" style={{ marginLeft: 'auto' }}>
+                <span className="readout dub-summary">
                   {selection.count === 0
                     ? 'Nothing ticked — tick a language to dub'
-                    : selection.all
+                    : selection.all && !(skipSilence && planned && planned.seconds_with_silence > planned.seconds + 0.5)
                       ? 'Dubbing the whole video'
-                      : `Dubbing ${clock(selection.seconds)} of ${clock(duration)} — only this is sent to ElevenLabs`}
+                      : `Dubbing ${clock(selection.seconds)} of ${clock(duration)} — only this is sent to ElevenLabs · ${cost(selection.seconds)}`}
                 </span>
               )}
+            </div>
+
+            <div className="timeline-tools">
+              <button type="button" className="again" onClick={undo} disabled={undoStack.length === 0}
+                title="Undo the last timeline edit (Ctrl+Z)">Undo</button>
+              <button type="button" className="again" onClick={redo} disabled={redoStack.length === 0}
+                title="Redo (Ctrl+Shift+Z)">Redo</button>
+              <span className="readout">
+                {undoStack.length > 0 ? `${undoStack.length} edit${undoStack.length === 1 ? '' : 's'} can be undone` : 'Edits to the timeline can be undone'}
+              </span>
             </div>
 
             <div className="timeline-legend">
@@ -502,6 +594,9 @@ export default function LanguageTimeline({
                       <option key={l.code} value={l.code}>{l.name}</option>
                     ))}
                   </select>
+                  <em className="costtag" title={`For ${Math.max(1, targetCount)} target language${targetCount === 1 ? '' : 's'}`}>
+                    {cost(secsOf(r))}
+                  </em>
                   <button type="button" title="Split this part at the video's current time" onClick={() => splitAt(i)}>
                     Split
                   </button>

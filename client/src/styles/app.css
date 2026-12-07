@@ -1151,7 +1151,7 @@ button:disabled {
 /* Player (left) and transcript (right) side by side. */
 .stage {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 380px;
+  grid-template-columns: minmax(0, 1fr) 420px;
   gap: 20px;
   align-items: stretch;
 }
@@ -1558,3 +1558,10 @@ button:disabled {
 .timeinput { width: 52px; padding: 2px 4px; font-family: var(--mono); font-size: 11px; background: var(--panel); border: 1px solid var(--rule); color: var(--ink); }
 .timeinput:disabled { opacity: 0.5; }
 .timeline-range button { text-decoration: underline dotted; text-underline-offset: 3px; }
+
+.timeline-tools { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.timeline-tools .again { padding: 3px 10px; font-size: 11px; }
+.costtag { font-style: normal; font-family: var(--mono); font-size: 10.5px; color: var(--ink-mute); white-space: nowrap; }
+
+/* The tick boxes sit on one line; the summary goes on its own line below. */
+.dub-pick .dub-summary { flex-basis: 100%; margin-left: 0; text-align: right; }

@@ -497,7 +497,7 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
 
     try {
       await saveSettings();
-      const data = await api.convert(project.id, sampleS);
+      const data = await api.convert(project.id, sampleS, selection?.skipSilence);
       setJobId(data.job_id);
       pollStatus(data.job_id);
       api.getProject(project.id).then(onProjectChange).catch(() => {});
@@ -649,7 +649,9 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
   // a URL source with no explicit range gives us nothing to multiply.
   // Ticked language ranges (a partial selection) are all that is sent.
   const partial = selection !== null && !selection.all;
-  const billedSeconds = partial
+  // Ticked ranges, or the whole video with long silences cut out, are sent instead of the video.
+  const sendsRanges = selection !== null && (partial || (selection.skipSilence && selection.seconds < (duration ?? 0) - 0.5));
+  const billedSeconds = sendsRanges
     ? useSection ? null : selection!.seconds
     : sectionLength !== null ? sectionLength : useSection ? null : duration;
   const creditsPerMin =
@@ -739,6 +741,8 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
             onSeek={seekTo}
             onSelection={setSelection}
             onSkipRanges={(r) => { skipRef.current = r; }}
+            costPerMin={{ credits: creditsPerMin, usd: usdPerMin }}
+            targetCount={targetLangs.length}
             langName={nameOf}
             langOptions={SOURCE_LANGUAGES.filter((l) => l.code !== 'auto')}
             spokenLangs={project.spoken_langs ?? []}
