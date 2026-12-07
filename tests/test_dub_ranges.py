@@ -256,3 +256,179 @@ def test_convert_without_a_transcript_is_unchanged(client, monkeypatch, tiny_vid
     c.post(f"/api/projects/{pid}/video", files={"video": ("c.mp4", io.BytesIO(tiny_video), "video/mp4")})
     job = pr.get_job(c.post(f"/api/projects/{pid}/convert").json()["job_id"])
     assert job.dub_ranges is None
+
+
+# ---- dubbing v1 (cheaper model) and the test dub -------------------------------
+
+def test_cost_estimates_by_model():
+    from server.services.pipeline import estimate_cost
+    assert estimate_cost("v2", False, 60, 1) == (13500, 2.20)
+    assert estimate_cost("v1", False, 60, 1) == (3000, 0.50)
+    assert estimate_cost("v1", True, 60, 2) == (4000, 0.66)          # watermark: cheaper; two languages
+    assert estimate_cost("v1", False, 30, 1) == (1500, 0.25)
+
+
+def test_parse_srt():
+    from server.services.dubbing import parse_srt
+    segs = parse_srt("1\n00:00:01,500 --> 00:00:03,000\nHello there\n\n2\n00:01:00,000 --> 00:01:02,250\nSecond\nline\n")
+    assert [(s.start_s, s.end_s, s.translation) for s in segs] == [(1.5, 3.0, "Hello there"), (60.0, 62.25, "Second line")]
+    assert parse_srt("") == []
+
+
+def test_v1_requests(tmp_path, monkeypatch):
+    import httpx
+    from server.services import dubbing
+
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "k")
+    f = tmp_path / "c.mp4"; f.write_bytes(b"x")
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, request.url.path, request.url.params.get("format_type"), request.content))
+        if request.method == "POST":
+            return httpx.Response(200, json={"dubbing_id": "D1", "expected_duration_sec": 9})
+        if request.url.path.endswith("/D1"):
+            return httpx.Response(200, json={"status": "dubbed"})
+        if "/transcript/" in request.url.path:
+            return httpx.Response(200, text="1\n00:00:00,000 --> 00:00:01,000\nHi\n")
+        return httpx.Response(200, content=b"MP4DATA")
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(dubbing.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+
+    async def go():
+        did = await dubbing.v1_create(str(f), "en", "ml", watermark=True)
+        st = await dubbing.v1_status(did)
+        out = await dubbing.v1_download(did, "en", str(tmp_path / "o.mp4"))
+        tr = await dubbing.v1_transcript(did, "en")
+        return did, st, out, tr
+    did, st, out, tr = asyncio.run(go())
+    assert did == "D1" and st["status"] == "dubbed" and (tmp_path / "o.mp4").read_bytes() == b"MP4DATA"
+    assert tr[0].translation == "Hi"
+    post = seen[0]
+    assert post[:2] == ("POST", "/v1/dubbing")
+    for needle in (b'name="target_lang"', b"en", b'name="source_lang"', b"ml", b'name="watermark"', b"true"):
+        assert needle in post[3]
+    assert ("GET", "/v1/dubbing/D1/audio/en") in [(m, p) for m, p, *_ in seen]
+    assert seen[-1][2] == "srt"
+
+    # auto-detect leaves source_lang off
+    seen.clear()
+    asyncio.run(dubbing.v1_create(str(f), "en", "auto"))
+    assert b'name="source_lang"' not in seen[0][3] and b'name="watermark"' in seen[0][3]
+
+
+def test_pipeline_v1_uploads_per_language_and_places_audio(env, tmp_path, monkeypatch):
+    pipeline, db = env
+    src = str(tmp_path / "full.mp4")
+    _video(src, 20)
+    project = db.create_project("P")
+    uploads = []
+
+    async def credits(): return 100000
+    async def v1_create(path, lang, source, watermark):
+        uploads.append((path, lang, source, watermark, _duration(path)))
+        return f"D-{lang}"
+    async def wait_v1(did, estimate_s=None, on_progress=None): return {"status": "dubbed"}
+    async def v1_download(did, lang, path):
+        _tone(path, 1000, 8)  # dubbed clip audio; ffmpeg reads the content, not the name
+        return path
+    async def v1_transcript(did, lang):
+        return [TranscriptSegment(id="1", start_s=0.5, end_s=2.0, translation="X")]
+    async def no_v2(*a, **k): raise AssertionError("v2 project API must not be used for v1")
+    for name, fn in [("_fetch_credits_remaining", credits), ("v1_create", v1_create), ("wait_for_v1", wait_v1),
+                     ("v1_download", v1_download), ("v1_transcript", v1_transcript),
+                     ("create_project", no_v2), ("create_language_target", no_v2)]:
+        monkeypatch.setattr(pipeline, name, fn)
+
+    job = pipeline.create_job(
+        "jobv1", src, source_lang="ml", target_langs=["en", "hi"], app_project_id=project["id"],
+        dub_ranges=[DubRange(start=4, end=8), DubRange(start=12, end=16)],
+        dubbing_model="v1", watermark=False,
+    )
+
+    async def main():
+        task = asyncio.create_task(pipeline.run_pipeline("jobv1"))
+        for _ in range(400):
+            await asyncio.sleep(0.05)
+            if job.status == JobStatus.AWAITING_APPROVAL and "jobv1" in pipeline._approval_events:
+                break
+        # 8 s x 2 languages at 3,000 credits/min and $0.50/min
+        assert job.estimated_credits == 800 and job.estimated_usd == pytest.approx(0.13, abs=0.01)
+        pipeline.approve_job("jobv1")
+        await task
+    asyncio.run(main())
+
+    assert job.status == JobStatus.COMPLETED, job.error
+    assert sorted(u[1] for u in uploads) == ["en", "hi"]                       # one upload per language
+    assert all(u[0].endswith("ranges_source.mp4") and u[2] == "ml" and u[3] is False for u in uploads)
+    assert all(u[4] == pytest.approx(8.0, abs=0.3) for u in uploads)             # only the chosen seconds
+    for out in job.outputs:
+        assert _duration(out.output_path) == pytest.approx(20.0, abs=0.5)
+        for t0, t1, hz in [(1, 3, 300), (5, 7, 1000), (9, 11, 300), (13, 15, 1000)]:
+            assert _dominant_hz(out.output_path, t0, t1) == pytest.approx(hz, abs=30), (out.lang, t0, t1)
+        assert [(round(s.start_s, 2)) for s in out.segments] == [4.5]            # subtitles back on the timeline
+
+
+def test_v1_language_failure_does_not_sink_the_others(env, tmp_path, monkeypatch):
+    pipeline, db = env
+    src = str(tmp_path / "full.mp4"); _video(src, 10)
+    project = db.create_project("P")
+
+    async def credits(): return 1
+    async def v1_create(path, lang, source, watermark):
+        if lang == "hi":
+            raise RuntimeError("ElevenLabs dubbing (v1) creation failed (422): language not supported")
+        return "D"
+    async def wait_v1(did, estimate_s=None, on_progress=None): return {"status": "dubbed"}
+    async def v1_download(did, lang, path):
+        _tone(path, 1000, 10); return path
+    async def v1_transcript(did, lang): raise RuntimeError("nope")  # subtitles are best effort
+    for name, fn in [("_fetch_credits_remaining", credits), ("v1_create", v1_create), ("wait_for_v1", wait_v1),
+                     ("v1_download", v1_download), ("v1_transcript", v1_transcript)]:
+        monkeypatch.setattr(pipeline, name, fn)
+    job = pipeline.create_job("jobv1b", src, target_langs=["en", "hi"], app_project_id=project["id"], dubbing_model="v1")
+
+    async def main():
+        task = asyncio.create_task(pipeline.run_pipeline("jobv1b"))
+        for _ in range(400):
+            await asyncio.sleep(0.05)
+            if job.status == JobStatus.AWAITING_APPROVAL and "jobv1b" in pipeline._approval_events:
+                break
+        pipeline.approve_job("jobv1b")
+        await task
+    asyncio.run(main())
+    assert job.status == JobStatus.COMPLETED
+    assert [o.lang for o in job.completed_outputs()] == ["en"]
+    assert "language not supported" in job.output_for("hi").error
+
+
+def test_project_model_setting_and_test_dub(client, tiny_video, monkeypatch):
+    c, pr = client
+    ran = []
+    async def fake_run(job_id): ran.append(job_id)
+    monkeypatch.setattr(pr, "run_pipeline", fake_run)
+    import io
+    pid = c.post("/api/projects", json={"name": "P", "target_langs": ["en", "hi"]}).json()["id"]
+    assert c.get(f"/api/projects/{pid}").json()["dubbing_model"] == "v2"
+    r = c.patch(f"/api/projects/{pid}", json={"dubbing_model": "v1", "v1_watermark": True})
+    assert (r.json()["dubbing_model"], r.json()["v1_watermark"]) == ("v1", True)
+    assert c.patch(f"/api/projects/{pid}", json={"dubbing_model": "v3"}).status_code == 400
+    assert c.patch(f"/api/projects/{pid}", json={"dubbing_model": None}).status_code == 400
+    assert c.post(f"/api/projects/{pid}/video", files={"video": ("a.mp4", io.BytesIO(tiny_video), "video/mp4")}).status_code == 200
+
+    import server.services.pipeline as pl
+    r = c.post(f"/api/projects/{pid}/convert", json={"sample_s": 4})
+    assert r.status_code == 200 and "Test dub of 4 s into en" in r.json()["message"]
+    job = pl.get_job(r.json()["job_id"])
+    assert (job.dubbing_model, job.watermark, job.target_langs) == ("v1", True, ["en"])   # model carried, one language
+    assert [(d.start, d.end) for d in job.dub_ranges] == [(0.0, 4.0)]
+    job.status = JobStatus.COMPLETED  # the fake pipeline never ran; free the project for the next start
+    assert c.post(f"/api/projects/{pid}/convert", json={"sample_s": 0}).status_code == 400
+    assert c.post(f"/api/projects/{pid}/convert", json={"sample_s": 999}).status_code == 400
+
+
+def test_sample_takes_the_first_seconds_across_ranges():
+    from server.project_routes import _sample_ranges
+    got = _sample_ranges([DubRange(start=30, end=40), DubRange(start=2, end=6, lang="ml")], 6)
+    assert [(r.start, r.end) for r in got] == [(2, 6), (30, 32)]

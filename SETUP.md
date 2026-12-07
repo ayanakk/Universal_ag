@@ -344,3 +344,31 @@ in `client/src/ProjectWorkspace.tsx`; change both together.
 Each project card shows three steps: Video (added or not), Transcript (languages found
 and engine, or running/failed) and Dub (done with its languages, running, waiting for
 approval, failed or not started). The list refreshes when you come back to it.
+
+
+## Dubbing model: v2 or v1 (and the test dub)
+
+Pick the **Dubbing model** in a project's settings.
+
+| | Model | API price per minute per language | Notes |
+| --- | --- | --- | --- |
+| v2 | `dubbing_v2` (default) | $2.20 (13,500 credits/min) | project API, voice cloning, one shared transcript for all languages |
+| v1 | legacy `POST /v1/dubbing` | $0.50, or $0.33 with a watermark (3,000 / 2,000 credits/min) | one upload and charge **per language**, mono output |
+
+The approval dialog and the spend preview use the chosen model's price. **v1 has not been
+run against the real service from this repo.** Please check, on first use: that the
+`/v1/dubbing` request is accepted (`target_lang`, `source_lang`, `watermark`, `num_speakers`),
+the status values (`dubbing` / `dubbed` / `failed`), the download path
+`GET /v1/dubbing/{id}/audio/{lang}` (an MP4 for a video upload; its audio is placed back on
+the timeline), and the subtitle path `GET /v1/dubbing/{id}/transcript/{lang}?format_type=srt`
+(best effort; a failure there only means no subtitles). A comment in `dubbing.py` records
+that the legacy endpoint's transcription did not support Malayalam as a source; ElevenLabs'
+current language table lists it, so it is unconfirmed either way.
+
+**Test dub** (button under "Dub to ..."): dubs only the first 30 seconds of what would be
+dubbed (the ticked ranges, or the video), into the first target language only, with the
+chosen model. About $0.25 on v1 without a watermark, $1.10 on v2. Use it to hear a result
+before paying for everything. `POST /api/projects/{id}/convert` with `{"sample_s": 30}`.
+
+Suggested first check on the other machine: choose v1, no watermark, press Test dub on a
+Malayalam clip, and compare against the same test dub on v2.

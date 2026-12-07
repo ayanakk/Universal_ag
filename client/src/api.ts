@@ -5,6 +5,8 @@ export type Project = {
   source_lang: string;
   target_langs: string[];
   spoken_langs: string[];
+  dubbing_model: 'v1' | 'v2';
+  v1_watermark: boolean;
   subtitles: boolean;
   output_type: 'video' | 'audio';
   start_time: number | null;
@@ -26,7 +28,7 @@ export type Project = {
 export type ProjectSettings = Partial<
   Pick<
     Project,
-    'name' | 'description' | 'source_lang' | 'target_langs' | 'spoken_langs' | 'subtitles' | 'output_type' | 'start_time' | 'end_time'
+    'name' | 'description' | 'source_lang' | 'target_langs' | 'spoken_langs' | 'dubbing_model' | 'v1_watermark' | 'subtitles' | 'output_type' | 'start_time' | 'end_time'
   >
 >;
 
@@ -121,6 +123,9 @@ export const api = {
     request<Analysis>(`/api/projects/${id}/analysis/ranges`, json('PUT', edits)),
   editLayout: (id: string, ranges: { start: number; end: number; lang: string; selected: boolean }[]) =>
     request<Analysis>(`/api/projects/${id}/analysis/layout`, json('PUT', ranges)),
-  convert: (id: string) =>
-    request<{ job_id: string; status: string }>(`/api/projects/${id}/convert`, { method: 'POST' }),
+  /** `sampleS`: only dub the first N seconds, into the first target language (a cheap test). */
+  convert: (id: string, sampleS?: number) =>
+    request<{ job_id: string; status: string }>(
+      `/api/projects/${id}/convert`,
+      sampleS ? json('POST', { sample_s: sampleS }) : { method: 'POST' }),
 };

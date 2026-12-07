@@ -25,6 +25,11 @@ from server.models import (
     OutputType,
 )
 from server.services.dubbing import (
+    parse_srt,
+    v1_create,
+    v1_download,
+    v1_transcript,
+    wait_for_v1,
     create_language_target,
     create_project,
     download_output,
@@ -37,6 +42,7 @@ from server.services.dubbing import (
 from server.services.arabic import keep_arabic
 from server.services import ranges as rng
 from server.services.ffmpeg_utils import (
+    extract_audio_hq,
     compose_dub_timeline,
     cut_and_join,
     get_video_duration,
@@ -65,6 +71,21 @@ _FANOUT_SPAN = 57
 # so this slightly over-estimates, which is the safe side for a spend preview.
 # The frontend uses the same figure (CREDITS_PER_MIN_PER_LANG).
 _CREDITS_PER_SEC_PER_LANG = 225
+
+# Dubbing v1, from the same pages: 2,000 credits/min with a watermark, 3,000 without.
+# Through the API it is billed in dollars: $0.33/min with a watermark, $0.50 without
+# (v2: $2.20/min). Keep the credit rates in step with the frontend.
+_V1_CREDITS_PER_MIN = {True: 2000, False: 3000}
+_USD_PER_MIN = {"v2": 2.20, "v1_watermark": 0.33, "v1": 0.50}
+
+
+def estimate_cost(model: str, watermark: bool, seconds: float, languages: int) -> tuple[int, float]:
+    """(credits, dollars) for dubbing ``seconds`` of video into ``languages`` languages."""
+    minutes = seconds / 60 * languages
+    if model == "v1":
+        return int(minutes * _V1_CREDITS_PER_MIN[watermark]), round(
+            minutes * _USD_PER_MIN["v1_watermark" if watermark else "v1"], 2)
+    return int(seconds * languages * _CREDITS_PER_SEC_PER_LANG), round(minutes * _USD_PER_MIN["v2"], 2)
 
 # How long (seconds) to wait for the user to approve before auto-failing.
 _APPROVAL_TIMEOUT_S = 600  # 10 minutes
@@ -151,6 +172,8 @@ def create_job(
     output_type: Optional[OutputType] = None,
     app_project_id: Optional[str] = None,
     dub_ranges: Optional[list[DubRange]] = None,
+    dubbing_model: str = "v2",
+    watermark: bool = False,
 ) -> Job:
     # Preserve the caller's order but drop duplicates — dubbing the same
     # language twice would silently double the credit spend.
@@ -170,6 +193,8 @@ def create_job(
         outputs=[LanguageOutput(lang=l) for l in langs],
         app_project_id=app_project_id,
         dub_ranges=dub_ranges or None,
+        dubbing_model=dubbing_model if dubbing_model in ("v1", "v2") else "v2",
+        watermark=watermark,
     )
     _jobs[job_id] = job
     persist_job(job)
@@ -209,6 +234,41 @@ def _derive_job_status(job: Job) -> JobStatus:
     return JobStatus.DUBBING
 
 
+async def _fetch_v1(
+    job: Job,
+    out: LanguageOutput,
+    lang_dir: str,
+    upload_path: str,
+    estimate_s: float,
+    on_progress,
+) -> tuple[str, list]:
+    """Dub one language with the v1 API: upload, wait, download, take the audio.
+
+    Returns (dubbed audio wav, subtitle segments). Subtitles are best effort: a
+    failure fetching them leaves an empty list and does not fail the language.
+    """
+    print(f"[{job.id}] [{out.lang}] Uploading to ElevenLabs (dubbing v1)...")
+    dubbing_id = await v1_create(upload_path, out.lang, job.source_lang, job.watermark)
+    out.language_id = dubbing_id
+    if _is_cancelled(job):
+        return "", []
+    await wait_for_v1(dubbing_id, estimate_s=estimate_s, on_progress=on_progress)
+    if _is_cancelled(job):
+        return "", []
+    out.status = LanguageOutputStatus.DOWNLOADING
+    out.progress = 0.75
+    _sync_progress(job)
+    dubbed_file = os.path.join(lang_dir, "dubbed_v1.mp4")  # a video upload comes back as MP4
+    await v1_download(dubbing_id, out.lang, dubbed_file)
+    audio_path = await extract_audio_hq(dubbed_file, os.path.join(lang_dir, "dubbed_audio.wav"))
+    try:
+        segments = await v1_transcript(dubbing_id, out.lang)
+    except Exception as exc:
+        print(f"[{job.id}] [{out.lang}] v1 subtitles unavailable: {exc}")
+        segments = []
+    return audio_path, segments
+
+
 async def _run_language(
     job: Job,
     out: LanguageOutput,
@@ -216,6 +276,7 @@ async def _run_language(
     source_path: str,
     estimate_s: float,
     ranges: Optional[list[rng.Range]] = None,
+    upload_path: Optional[str] = None,
 ) -> None:
     """Wait out one language target, then fetch, subtitle and mux it.
 
@@ -225,38 +286,50 @@ async def _run_language(
     ``source_path`` is the full video the output is built on. When ``ranges`` is
     given, only those ranges were dubbed: the dubbed track is on the joined
     clip's timeline, so it is mapped back onto the original one.
+
+    ``upload_path`` (v1 only) is the clip to upload for this language.
     """
     job_id = job.id
     lang_dir = os.path.join(work_dir, out.lang)
     os.makedirs(lang_dir, exist_ok=True)
 
     try:
-        # Wait for translation + voice cloning + synthesis.
         out.status = LanguageOutputStatus.DUBBING
 
         def on_dub_progress(fraction: float) -> None:
             out.progress = fraction * 0.75
             _sync_progress(job)
 
-        dubbed = await wait_for_language(
-            job.project_id,
-            out.language_id,
-            estimate_s=estimate_s,
-            on_progress=on_dub_progress,
-        )
-        for w in dubbed.warnings:
-            print(f"[{job_id}] [{out.lang}] Dubbing warning: {w}")
+        if job.dubbing_model == "v1":
+            # v1: this language is its own upload. The dubbed MP4 comes back whole;
+            # keep its audio and the (dubbed-language) subtitles.
+            audio_path, segments = await _fetch_v1(
+                job, out, lang_dir, upload_path or source_path, estimate_s, on_dub_progress)
+        else:
+            # Wait for translation + voice cloning + synthesis.
+            dubbed = await wait_for_language(
+                job.project_id,
+                out.language_id,
+                estimate_s=estimate_s,
+                on_progress=on_dub_progress,
+            )
+            for w in dubbed.warnings:
+                print(f"[{job_id}] [{out.lang}] Dubbing warning: {w}")
+
+            if _is_cancelled(job):
+                return
+
+            # Download the dubbed audio track.
+            out.status = LanguageOutputStatus.DOWNLOADING
+            out.progress = 0.75
+            _sync_progress(job)
+            print(f"[{job_id}] [{out.lang}] Downloading dubbed audio...")
+            audio_path = os.path.join(lang_dir, "dubbed_audio.wav")
+            await download_output(dubbed.lossless_audio_url, audio_path)
+            segments = None  # fetched below
 
         if _is_cancelled(job):
             return
-
-        # Download the dubbed audio track.
-        out.status = LanguageOutputStatus.DOWNLOADING
-        out.progress = 0.75
-        _sync_progress(job)
-        print(f"[{job_id}] [{out.lang}] Downloading dubbed audio...")
-        audio_path = os.path.join(lang_dir, "dubbed_audio.wav")
-        await download_output(dubbed.lossless_audio_url, audio_path)
 
         # The transcript is always fetched — it feeds the on-screen preview and
         # costs nothing extra. Subtitle files are only written when the job
@@ -264,7 +337,8 @@ async def _run_language(
         out.progress = 0.85
         _sync_progress(job)
         try:
-            segments = await get_target_transcript(job.project_id, out.language_id)
+            if segments is None:
+                segments = await get_target_transcript(job.project_id, out.language_id)
             # Arabic speech stays Arabic: keep its text in subtitles and
             # restore the original audio over the dub below.
             if ranges:
@@ -472,7 +546,8 @@ async def run_pipeline(job_id: str) -> None:
             duration_s = 60.0  # safe fallback if ffprobe fails
 
         num_langs = len(job.target_langs)
-        estimated = int(duration_s * num_langs * _CREDITS_PER_SEC_PER_LANG)
+        estimated, estimated_usd = estimate_cost(
+            job.dubbing_model, job.watermark, duration_s, num_langs)
         remaining = await _fetch_credits_remaining()
 
         _update(
@@ -480,6 +555,7 @@ async def run_pipeline(job_id: str) -> None:
             status=JobStatus.AWAITING_APPROVAL,
             progress=5,
             estimated_credits=estimated,
+            estimated_usd=estimated_usd,
             credits_remaining=remaining,
         )
         print(
@@ -507,74 +583,87 @@ async def run_pipeline(job_id: str) -> None:
 
         print(f"[{job_id}] Approved — proceeding to ElevenLabs upload")
 
-        # Step 2: Upload the source media
-        _update(job, status=JobStatus.SUBMITTING, progress=8)
-        print(f"[{job_id}] Uploading video to ElevenLabs...")
-        created = await create_project(source_path, job.source_lang)
-        _update(job, project_id=created.project_id)
-        print(f"[{job_id}] Project {created.project_id} created")
+        if job.dubbing_model == "v1":
+            # Dubbing v1: no shared project. Every language uploads the clip and is
+            # billed on its own, so they all start here, concurrently.
+            _update(job, status=JobStatus.DUBBING, progress=_FANOUT_START)
+            print(f"[{job_id}] Dubbing (v1) into {', '.join(job.target_langs)}...")
+            estimate_s = max(duration_s * 3, 60)
+            await asyncio.gather(
+                *(
+                    _run_language(job, out, work_dir, base_path, estimate_s, dub_ranges, source_path)
+                    for out in job.outputs
+                )
+            )
+        else:
+            # Step 2: Upload the source media
+            _update(job, status=JobStatus.SUBMITTING, progress=8)
+            print(f"[{job_id}] Uploading video to ElevenLabs...")
+            created = await create_project(source_path, job.source_lang)
+            _update(job, project_id=created.project_id)
+            print(f"[{job_id}] Project {created.project_id} created")
 
-        if _is_cancelled(job):
-            print(f"[{job_id}] Cancelled after upload")
-            return
+            if _is_cancelled(job):
+                print(f"[{job_id}] Cancelled after upload")
+                return
 
-        # Step 3: Wait for transcription — paid for once, reused by every target
-        _update(job, status=JobStatus.TRANSCRIBING, progress=10)
-        print(
-            f"[{job_id}] Transcribing "
-            f"{'auto-detected' if job.source_lang == AUTO_DETECT else job.source_lang}"
-            " audio..."
-        )
-
-        def on_transcribe_progress(fraction: float) -> None:
-            _update(job, progress=round(10 + fraction * 25))
-
-        project = await wait_for_project(
-            created.project_id, on_progress=on_transcribe_progress
-        )
-        for w in project.warnings:
-            print(f"[{job_id}] Source warning: {w}")
-
-        if _is_cancelled(job):
-            print(f"[{job_id}] Cancelled after transcription")
-            return
-
-        # Step 4: Submit every target language — credits are spent here, once
-        # per language. Submitting them all up front lets ElevenLabs work on
-        # them in parallel rather than one after another.
-        _update(job, status=JobStatus.DUBBING, progress=_FANOUT_START)
-        print(f"[{job_id}] Dubbing into {', '.join(job.target_langs)}...")
-
-        for out in job.outputs:
-            try:
-                target = await create_language_target(created.project_id, out.lang)
-                out.language_id = target.language_id
-                out.status = LanguageOutputStatus.DUBBING
-            except Exception as exc:
-                out.status = LanguageOutputStatus.FAILED
-                out.error = str(exc)
-                out.progress = 1.0
-                print(f"[{job_id}] [{out.lang}] Could not start: {exc}")
-
-        submitted = [o for o in job.outputs if o.language_id]
-        if not submitted:
-            raise RuntimeError(
-                "No target language could be started: "
-                + "; ".join(f"{o.lang}: {o.error}" for o in job.outputs)
+            # Step 3: Wait for transcription — paid for once, reused by every target
+            _update(job, status=JobStatus.TRANSCRIBING, progress=10)
+            print(
+                f"[{job_id}] Transcribing "
+                f"{'auto-detected' if job.source_lang == AUTO_DETECT else job.source_lang}"
+                " audio..."
             )
 
-        if _is_cancelled(job):
-            print(f"[{job_id}] Cancelled after language submission")
-            return
+            def on_transcribe_progress(fraction: float) -> None:
+                _update(job, progress=round(10 + fraction * 25))
 
-        # Step 5: Fan out. Each language runs its own tail concurrently.
-        estimate_s = max((project.duration_sec or 60) * 3, 60)
-        await asyncio.gather(
-            *(
-                _run_language(job, out, work_dir, base_path, estimate_s, dub_ranges)
-                for out in submitted
+            project = await wait_for_project(
+                created.project_id, on_progress=on_transcribe_progress
             )
-        )
+            for w in project.warnings:
+                print(f"[{job_id}] Source warning: {w}")
+
+            if _is_cancelled(job):
+                print(f"[{job_id}] Cancelled after transcription")
+                return
+
+            # Step 4: Submit every target language — credits are spent here, once
+            # per language. Submitting them all up front lets ElevenLabs work on
+            # them in parallel rather than one after another.
+            _update(job, status=JobStatus.DUBBING, progress=_FANOUT_START)
+            print(f"[{job_id}] Dubbing into {', '.join(job.target_langs)}...")
+
+            for out in job.outputs:
+                try:
+                    target = await create_language_target(created.project_id, out.lang)
+                    out.language_id = target.language_id
+                    out.status = LanguageOutputStatus.DUBBING
+                except Exception as exc:
+                    out.status = LanguageOutputStatus.FAILED
+                    out.error = str(exc)
+                    out.progress = 1.0
+                    print(f"[{job_id}] [{out.lang}] Could not start: {exc}")
+
+            submitted = [o for o in job.outputs if o.language_id]
+            if not submitted:
+                raise RuntimeError(
+                    "No target language could be started: "
+                    + "; ".join(f"{o.lang}: {o.error}" for o in job.outputs)
+                )
+
+            if _is_cancelled(job):
+                print(f"[{job_id}] Cancelled after language submission")
+                return
+
+            # Step 5: Fan out. Each language runs its own tail concurrently.
+            estimate_s = max((project.duration_sec or 60) * 3, 60)
+            await asyncio.gather(
+                *(
+                    _run_language(job, out, work_dir, base_path, estimate_s, dub_ranges)
+                    for out in submitted
+                )
+            )
 
         if _is_cancelled(job):
             print(f"[{job_id}] Cancelled during dubbing")

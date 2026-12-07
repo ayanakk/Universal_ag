@@ -179,6 +179,11 @@ export const SOURCE_LANGUAGES = [{ code: 'auto', name: 'Auto-detect' }, ...LANGU
  *  per language. Keep in step with _CREDITS_PER_SEC_PER_LANG (225/sec) in the server. */
 const CREDITS_PER_MIN_PER_LANG = 13500;
 
+/** Dubbing v1 (older, cheaper): 2,000 credits/min with a watermark, 3,000 without; the API
+ *  bills $0.33 / $0.50 per minute. v2 is $2.20. Keep in step with estimate_cost() in the server. */
+const V1_CREDITS_PER_MIN = { watermark: 2000, clean: 3000 };
+const USD_PER_MIN = { v2: 2.2, v1Watermark: 0.33, v1: 0.5 };
+
 const LANG_NAMES: Record<string, string> = Object.fromEntries(
   SOURCE_LANGUAGES.map((l) => [l.code, l.name])
 );
@@ -332,6 +337,8 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
   const [languages, setLanguages] = useState<LanguageStatus[]>([]);
   const [targetQuery, setTargetQuery] = useState('');
   const [wantSubtitles, setWantSubtitles] = useState(project.subtitles);
+  const [dubModel, setDubModel] = useState<'v1' | 'v2'>(project.dubbing_model ?? 'v2');
+  const [v1Watermark, setV1Watermark] = useState(project.v1_watermark ?? false);
   const [outputType, setOutputType] = useState<'video' | 'audio'>(
     project.output_type === 'audio' ? 'audio' : 'video'
   );
@@ -339,6 +346,8 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
 
   // Credit approval state — populated when the pipeline pauses at AWAITING_APPROVAL
   const [approval, setApproval] = useState<{
+    estimated_usd: number | null;
+    dubbing_model: string;
     estimated_credits: number;
     credits_remaining: number;
   } | null>(null);
@@ -421,6 +430,8 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
       output_type: updated.output_type,
       start_time: updated.start_time,
       end_time: updated.end_time,
+      dubbing_model: updated.dubbing_model,
+      v1_watermark: updated.v1_watermark,
     });
     setPanel(null);
   };
@@ -440,6 +451,8 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
         // Show approval modal when pipeline is paused for credit confirmation
         if (data.status === 'awaiting_approval') {
           setApproval({
+            estimated_usd: data.estimated_usd ?? null,
+            dubbing_model: data.dubbing_model ?? 'v2',
             estimated_credits: data.estimated_credits ?? 0,
             credits_remaining: data.credits_remaining ?? 0,
           });
@@ -468,7 +481,7 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
     }, 1500);
   }, []);
 
-  const handleConvert = async () => {
+  const handleConvert = async (sampleS?: number) => {
     if (!videoPreview || targetLangs.length === 0) return;
 
     setStatus('uploading');
@@ -484,7 +497,7 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
 
     try {
       await saveSettings();
-      const data = await api.convert(project.id);
+      const data = await api.convert(project.id, sampleS);
       setJobId(data.job_id);
       pollStatus(data.job_id);
       api.getProject(project.id).then(onProjectChange).catch(() => {});
@@ -593,6 +606,8 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
     output_type: outputType,
     start_time: useSection ? sectionStart : null,
     end_time: useSection ? sectionEnd : null,
+    dubbing_model: dubModel,
+    v1_watermark: v1Watermark,
   };
   const settingsKey = JSON.stringify(settings);
   const savedKey = useRef(
@@ -603,6 +618,8 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
       output_type: project.output_type,
       start_time: project.start_time,
       end_time: project.end_time,
+      dubbing_model: project.dubbing_model ?? 'v2',
+      v1_watermark: project.v1_watermark ?? false,
     })
   );
 
@@ -635,12 +652,14 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
   const billedSeconds = partial
     ? useSection ? null : selection!.seconds
     : sectionLength !== null ? sectionLength : useSection ? null : duration;
-  const creditEstimate =
-    billedSeconds && targetLangs.length > 0
-      ? Math.round(
-          (billedSeconds / 60) * CREDITS_PER_MIN_PER_LANG * targetLangs.length
-        )
-      : null;
+  const creditsPerMin =
+    dubModel === 'v1'
+      ? v1Watermark ? V1_CREDITS_PER_MIN.watermark : V1_CREDITS_PER_MIN.clean
+      : CREDITS_PER_MIN_PER_LANG;
+  const usdPerMin = dubModel === 'v1' ? (v1Watermark ? USD_PER_MIN.v1Watermark : USD_PER_MIN.v1) : USD_PER_MIN.v2;
+  const billedMinutes = billedSeconds && targetLangs.length > 0 ? (billedSeconds / 60) * targetLangs.length : null;
+  const creditEstimate = billedMinutes !== null ? Math.round(billedMinutes * creditsPerMin) : null;
+  const usdEstimate = billedMinutes !== null ? billedMinutes * usdPerMin : null;
 
   // Target picker. Dubbing into the source language is a no-op, so it is not
   // offered. Selected chips are pinned ahead of the rest: with ~90 languages
@@ -828,7 +847,7 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
                 </p>
                 <span className="targets-count">
                   {targetLangs.length} of {MAX_TARGETS}
-                  {creditEstimate !== null && ` · ~${creditEstimate.toLocaleString()} credits`}
+                  {creditEstimate !== null && ` · ~${creditEstimate.toLocaleString()} credits (about $${usdEstimate!.toFixed(2)})`}
                 </span>
               </div>
               <input
@@ -979,6 +998,37 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
               </section>
 
               <section className="control-group">
+                <p className="row-label">Dubbing model</p>
+                <div className="row-body">
+                  <div className="radios" role="radiogroup" aria-label="Dubbing model">
+                    {([
+                      ['v2', 'v2 · best quality', 'about $2.20 per minute per language'],
+                      ['v1', 'v1 · cheaper', v1Watermark ? 'about $0.33 per minute (watermark)' : 'about $0.50 per minute'],
+                    ] as const).map(([v, name, note]) => (
+                      <label key={v} className="radio" data-on={dubModel === v}>
+                        <input type="radio" name="dub-model" checked={dubModel === v} disabled={isProcessing}
+                          onChange={() => setDubModel(v)} />
+                        <span>{name}</span><em>{note}</em>
+                      </label>
+                    ))}
+                  </div>
+                  {dubModel === 'v1' && (
+                    <>
+                      <label className="check" style={{ marginTop: 8 }}>
+                        <input type="checkbox" checked={v1Watermark} disabled={isProcessing}
+                          onChange={(e) => setV1Watermark(e.target.checked)} />
+                        <span>Allow a watermark (cheaper)</span>
+                      </label>
+                      <p className="readout" style={{ marginTop: 8 }}>
+                        v1 has not been checked with Malayalam as the source language, is mono, and each target
+                        language is uploaded and billed separately. Use “Test dub” first.
+                      </p>
+                    </>
+                  )}
+                </div>
+              </section>
+
+              <section className="control-group">
                 <p className="row-label">Subtitles</p>
                 <div className="row-body">
                   <label className="check">
@@ -1005,7 +1055,7 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
                     <button
                       type="button"
                       className="go"
-                      onClick={handleConvert}
+                      onClick={() => handleConvert()}
                       disabled={!!sectionError || targetLangs.length === 0 || selection?.count === 0}
                     >
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -1018,6 +1068,20 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
                       {targetLangs.length === 1
                         ? `Dub to ${nameOf(targetLangs[0])}`
                         : `Dub to ${targetLangs.length} languages`}
+                    </button>
+                  )}
+
+                  {status === 'idle' && (
+                    <button
+                      type="button"
+                      className="again"
+                      style={{ marginTop: 8 }}
+                      onClick={() => handleConvert(30)}
+                      disabled={!!sectionError || targetLangs.length === 0 || selection?.count === 0}
+                      title="Dub only the first 30 seconds, into the first language, to hear a result before paying for all of it"
+                    >
+                      Test dub · first 30 s · {nameOf(targetLangs[0] ?? '')}
+                      {` (about $${((30 / 60) * usdPerMin).toFixed(2)})`}
                     </button>
                   )}
 
@@ -1247,7 +1311,9 @@ export default function ProjectWorkspace({ project, onBack, onProjectChange }: P
                   approval.credits_remaining >= approval.estimated_credits ? '#5af0a0' : '#f05a5a'],
                 ['After this job', Math.max(0, approval.credits_remaining - approval.estimated_credits).toLocaleString(),
                   approval.credits_remaining >= approval.estimated_credits ? '#aaa' : '#f05a5a'],
-                ['Approx. cost', `~$${((approval.estimated_credits / 100000) * 5.79).toFixed(2)}`, '#aaa'],
+                ['Approx. cost', approval.estimated_usd !== null
+                  ? `~$${approval.estimated_usd.toFixed(2)} at the API price (${approval.dubbing_model})`
+                  : `~$${((approval.estimated_credits / 100000) * 5.79).toFixed(2)}`, '#aaa'],
               ] as [string, string, string][]).map(([label, value, color]) => (
                 <div key={label} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span style={{ color: '#888', fontSize: '14px' }}>{label}</span>

@@ -183,6 +183,112 @@ async def get_language(project_id: str, language_id: str) -> DubbingLanguage:
     return _to_language(data)
 
 
+# ---- Dubbing v1 (the older single-call API) ---------------------------------
+#
+# Cheaper per minute than v2 (about $0.33/min with a watermark, $0.50 without,
+# against $2.20) but each target language is a separate upload. These endpoints
+# are written from ElevenLabs' legacy API reference and have NOT been run against
+# the real service from here; paths and fields to check on first use are marked.
+
+
+async def v1_create(
+    video_path: str,
+    target_lang: str,
+    source_lang: Optional[str] = None,
+    watermark: bool = False,
+) -> str:
+    """Upload and start one dub. Returns the dubbing id. Charges for this language now."""
+    file_path = Path(video_path)
+    form = {
+        "target_lang": target_lang,
+        # The legacy field defaults to auto-detect when omitted.
+        "watermark": "true" if watermark else "false",
+        "num_speakers": "0",  # 0 = detect
+        "name": f"video-translator {file_path.name}"[:200],
+    }
+    if source_lang and source_lang.lower() != AUTO_DETECT:
+        form["source_lang"] = source_lang
+    async with httpx.AsyncClient(timeout=httpx.Timeout(1800)) as client:
+        with open(file_path, "rb") as f:
+            data = await _api_request(
+                client, "POST", "/dubbing", context="dubbing (v1) creation",
+                files={"file": (file_path.name, f)}, data=form,
+            )
+    dubbing_id = data.get("dubbing_id")
+    if not dubbing_id:
+        raise RuntimeError(f"ElevenLabs dubbing (v1) creation returned no id: {data}")
+    return dubbing_id
+
+
+async def v1_status(dubbing_id: str) -> dict:
+    """{"status": "dubbing" | "dubbed" | "failed", "error": ...}"""
+    async with httpx.AsyncClient(timeout=httpx.Timeout(30)) as client:
+        return await _api_request(
+            client, "GET", f"/dubbing/{dubbing_id}", context="dubbing (v1) status check"
+        )
+
+
+async def wait_for_v1(
+    dubbing_id: str,
+    estimate_s: float,
+    on_progress: Optional[Callable[[float], None]] = None,
+) -> dict:
+    return await _poll(
+        "dubbing",
+        lambda: v1_status(dubbing_id),
+        lambda d: d.get("status") == "dubbed",
+        lambda d: (d.get("error") or "") if d.get("status") == "failed" else None,
+        estimate_s=estimate_s,
+        on_progress=on_progress,
+    )
+
+
+async def v1_download(dubbing_id: str, lang: str, output_path: str) -> str:
+    """The dubbed file: an MP4 when the upload was a video, an MP3 for audio."""
+    async with httpx.AsyncClient(timeout=httpx.Timeout(600)) as client:
+        resp = await client.get(
+            f"{ELEVENLABS_API_BASE}/dubbing/{dubbing_id}/audio/{lang}", headers=_headers()
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"ElevenLabs dubbed file download failed ({resp.status_code}): {resp.text[:200]}")
+        Path(output_path).write_bytes(resp.content)
+    return output_path
+
+
+def parse_srt(text: str) -> list[TranscriptSegment]:
+    """SRT subtitles -> segments (the dubbed language only; v1 gives no source text)."""
+    import re
+
+    def secs(t: str) -> float:
+        h, m, rest = t.replace(",", ".").split(":")
+        return int(h) * 3600 + int(m) * 60 + float(rest)
+
+    out: list[TranscriptSegment] = []
+    for block in re.split(r"\n\s*\n", text.strip().replace("\r\n", "\n")):
+        lines = [l for l in block.split("\n") if l.strip()]
+        timing = next((l for l in lines if "-->" in l), None)
+        if not timing:
+            continue
+        a, b = (x.strip() for x in timing.split("-->"))
+        body = " ".join(lines[lines.index(timing) + 1:]).strip()
+        out.append(TranscriptSegment(
+            id=str(len(out) + 1), start_s=secs(a), end_s=secs(b.split()[0]), translation=body or None,
+        ))
+    return out
+
+
+async def v1_transcript(dubbing_id: str, lang: str) -> list[TranscriptSegment]:
+    """Best effort: dubbed-language subtitles. CHECK the path/format on first real use."""
+    async with httpx.AsyncClient(timeout=httpx.Timeout(30)) as client:
+        resp = await client.get(
+            f"{ELEVENLABS_API_BASE}/dubbing/{dubbing_id}/transcript/{lang}",
+            params={"format_type": "srt"}, headers=_headers(),
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"ElevenLabs transcript fetch failed ({resp.status_code})")
+        return parse_srt(resp.text)
+
+
 # ---- Polling helpers -------------------------------------------------------
 
 T = TypeVar("T")

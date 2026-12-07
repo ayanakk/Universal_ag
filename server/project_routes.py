@@ -71,6 +71,7 @@ def _to_response(p: dict[str, Any]) -> ProjectResponse:
         **extra,
         **{k: p[k] for k in (
             "id", "name", "description", "source_lang", "target_langs", "spoken_langs", "subtitles",
+            "dubbing_model", "v1_watermark",
             "output_type", "start_time", "end_time", "source_url", "video_filename",
             "video_size", "last_job_id", "created_at", "updated_at",
         )},
@@ -137,7 +138,8 @@ async def update_project(project_id: str, body: ProjectUpdate):
 
     # Only fields the client actually sent; an explicit null clears a time bound.
     changes = body.model_dump(exclude_unset=True)
-    for required in ("name", "source_lang", "target_langs", "subtitles", "output_type"):
+    for required in ("name", "source_lang", "target_langs", "subtitles", "output_type",
+                     "dubbing_model", "v1_watermark"):
         if required in changes and changes[required] is None:
             return _error(400, f"{required} cannot be null")
     if "name" in changes:
@@ -150,6 +152,8 @@ async def update_project(project_id: str, body: ProjectUpdate):
         changes["target_langs"] = list(dict.fromkeys(changes["target_langs"]))
     if "spoken_langs" in changes:
         changes["spoken_langs"] = list(dict.fromkeys(changes["spoken_langs"] or []))
+    if "dubbing_model" in changes and changes["dubbing_model"] not in ("v1", "v2"):
+        return _error(400, "dubbing_model must be v1 or v2")
     if "output_type" in changes:
         changes["output_type"] = OutputType(changes["output_type"]).value
 
@@ -444,8 +448,34 @@ def _selected_ranges(analysis: Optional[dict]) -> Optional[list[DubRange]]:
     return [DubRange(start=r["start"], end=r["end"], lang=r.get("lang")) for r in chosen]
 
 
+class ConvertBody(BaseModel):
+    # Dub only the first N seconds of what would be dubbed, into the first target
+    # language: a cheap way to hear a result before paying for all of it.
+    sample_s: Optional[float] = None
+
+
+MAX_SAMPLE_S = 120.0
+
+
+def _sample_ranges(ranges: list[DubRange], seconds: float) -> list[DubRange]:
+    """The first ``seconds`` of the given ranges, in order."""
+    out, left = [], seconds
+    for r in sorted(ranges, key=lambda r: r.start):
+        if left <= 0:
+            break
+        take = min(r.end - r.start, left)
+        if take > 0:
+            out.append(DubRange(start=r.start, end=r.start + take, lang=r.lang))
+            left -= take
+    return out
+
+
 @router.post("/{project_id}/convert", response_model=ConvertResponse)
-async def convert_project(project_id: str, background_tasks: BackgroundTasks):
+async def convert_project(
+    project_id: str,
+    background_tasks: BackgroundTasks,
+    body: Optional[ConvertBody] = Body(default=None),
+):
     """Start dubbing the project's saved video with the project's settings."""
     project = db.get_project(project_id)
     if not project:
@@ -459,25 +489,47 @@ async def convert_project(project_id: str, background_tasks: BackgroundTasks):
     if dub_ranges == []:
         return _error(400, "Tick at least one language range to dub")
 
+    targets = project["target_langs"]
+    sample = body.sample_s if body else None
+    if sample is not None:
+        if not 1 <= sample <= MAX_SAMPLE_S:
+            return _error(400, f"Test length must be between 1 and {int(MAX_SAMPLE_S)} seconds")
+        whole = dub_ranges
+        if whole is None:  # nothing ticked-out: the video, or the section chosen for dubbing
+            try:
+                length = await get_video_duration(project["video_path"])
+            except Exception:
+                return _error(400, "Could not read the saved video")
+            start = project["start_time"] or 0.0
+            end = min(project["end_time"] or length, length)
+            whole = [DubRange(start=start, end=end)]
+        dub_ranges = _sample_ranges(whole, sample)
+        if not dub_ranges:
+            return _error(400, "Nothing to test")
+        targets = targets[:1]
+
     job_id = str(uuid.uuid4())
     job = create_job(
         job_id,
         project["video_path"],
         dub_ranges=dub_ranges,
         source_lang=project["source_lang"],
-        target_langs=project["target_langs"],
+        target_langs=targets,
         start_time=project["start_time"],
         end_time=project["end_time"],
         subtitles=project["subtitles"],
         output_type=OutputType(project["output_type"]),
         app_project_id=project_id,
+        dubbing_model=project["dubbing_model"],
+        watermark=project["v1_watermark"],
     )
     db.update_project(project_id, last_job_id=job_id)
     background_tasks.add_task(run_pipeline, job_id)
     return ConvertResponse(
         job_id=job.id,
         status=job.status.value,
-        message=f"Dubbing into {len(job.target_langs)} language(s)",
+        message=(f"Test dub of {int(sample)} s into {job.target_langs[0]}" if sample is not None
+                 else f"Dubbing into {len(job.target_langs)} language(s)"),
     )
 
 

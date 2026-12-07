@@ -180,6 +180,16 @@ async def extract_audio_wav(video_path: str, output_path: str) -> str:
     return output_path
 
 
+async def extract_audio_hq(video_path: str, output_path: str) -> str:
+    """The audio of a (dubbed) video as 44.1 kHz stereo WAV, for placing back on a timeline."""
+    await _run(
+        ["ffmpeg", "-y", "-i", video_path, "-vn", "-ac", "2", "-ar", "44100",
+         "-c:a", "pcm_s16le", output_path],
+        context="Extract dubbed audio",
+    )
+    return output_path
+
+
 async def cut_and_join(
     video_path: str,
     ranges: list[tuple[float, float]],

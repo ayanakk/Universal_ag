@@ -136,6 +136,10 @@ class Job(BaseModel):
     dub_ranges: Optional[list[DubRange]] = None
     # Subtitle files come free with the dubbing transcript, so they are written
     # unless the caller says they are not wanted.
+    # "v2": the project API (voice cloning, best quality). "v1": the older single-call
+    # API, about 4-7x cheaper per minute; one upload per language.
+    dubbing_model: str = "v2"
+    watermark: bool = False  # v1 only: a watermark makes it cheaper
     subtitles: bool = True
     # Whether to produce a full dubbed video or just the translated audio track.
     output_type: OutputType = OutputType.VIDEO
@@ -149,6 +153,7 @@ class Job(BaseModel):
     bundle_path: Optional[str] = None
     error: Optional[str] = None
     estimated_credits: Optional[int] = None
+    estimated_usd: Optional[float] = None  # at the API's per-minute price for the model
     credits_remaining: Optional[int] = None
     created_at: datetime = Field(default_factory=datetime.now)
 
@@ -220,6 +225,8 @@ class JobStatusResponse(BaseModel):
     completed_count: int = 0
     total_count: int = 0
     estimated_credits: Optional[int] = None
+    estimated_usd: Optional[float] = None
+    dubbing_model: str = "v2"
     credits_remaining: Optional[int] = None
 
 
@@ -239,6 +246,8 @@ class ProjectCreate(BaseModel):
     start_time: Optional[float] = None
     end_time: Optional[float] = None
     spoken_langs: list[str] = []
+    dubbing_model: str = "v2"
+    v1_watermark: bool = False
 
 
 class ProjectUpdate(BaseModel):
@@ -254,6 +263,8 @@ class ProjectUpdate(BaseModel):
     end_time: Optional[float] = None
     # Languages spoken in the video; limits what local transcription picks from.
     spoken_langs: Optional[list[str]] = None
+    dubbing_model: Optional[str] = None
+    v1_watermark: Optional[bool] = None
 
 
 class ProjectResponse(BaseModel):
@@ -263,6 +274,8 @@ class ProjectResponse(BaseModel):
     source_lang: str
     target_langs: list[str]
     spoken_langs: list[str] = []
+    dubbing_model: str = "v2"
+    v1_watermark: bool = False
     subtitles: bool
     output_type: str
     start_time: Optional[float] = None
