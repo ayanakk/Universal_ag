@@ -156,7 +156,7 @@ def test_pipeline_dubs_only_selected_ranges(env, tmp_path, monkeypatch):
             if job.status == JobStatus.AWAITING_APPROVAL and "job1" in pipeline._approval_events:
                 break
         # the credit estimate is for the 8 selected seconds, not the 20 s video
-        assert job.estimated_credits == pytest.approx(8 * 202, rel=0.1)
+        assert job.estimated_credits == pytest.approx(8 * 225, rel=0.1)
         pipeline.approve_job("job1")
         await task
 

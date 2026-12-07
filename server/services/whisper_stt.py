@@ -9,12 +9,14 @@ seconds, which is useless for a video that switches language.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import time
 import uuid
 from typing import Callable, Optional
 
 from server.models import TranscriptSegment
+from server.services import langdetect
 from server.services.langdetect import break_tie
 
 DEFAULT_MODEL = "small"
@@ -85,6 +87,29 @@ def plan_chunks(
                 continue
         chunks.append((start, end))
     return chunks
+
+
+LOW_CONFIDENCE = 0.5  # below this a line is shown greyed out
+
+
+def segment_confidence(
+    avg_logprob: Optional[float], compression_ratio: Optional[float], text: str, lang: Optional[str]
+) -> float:
+    """0..1 trust in one decoded segment.
+
+    Starts from the model's own average token probability, and is capped low for
+    the two tell-tale signs of garbage: repetitive output, and text written in a
+    script the language is not written in (a model printing Devanagari for
+    Malayalam speech).
+    """
+    conf = math.exp(avg_logprob) if avg_logprob is not None else 0.5
+    if compression_ratio is not None and compression_ratio > 2.4:
+        conf = min(conf, 0.2)
+    script = langdetect.script_of(text)
+    expected = langdetect.SCRIPT_LANGS
+    if script in expected and lang and lang not in expected[script]:
+        conf = min(conf, 0.2)
+    return round(max(0.0, min(1.0, conf)), 2)
 
 
 WINDOW_S = 6.0  # language-only mode: one language guess per this much speech
@@ -204,6 +229,7 @@ def _transcribe_blocking(
             text = part.text.strip()
             if not text:
                 continue
+            label = break_tie(cands, text) if len(cands) > 1 else lang
             segments.append(
                 TranscriptSegment(
                     id=uuid.uuid4().hex[:12],
@@ -211,7 +237,10 @@ def _transcribe_blocking(
                     start_s=round(c_start + part.start, 3),
                     end_s=round(c_start + part.end, 3),
                     source_text=text,
-                    lang=break_tie(cands, text) if len(cands) > 1 else lang,
+                    lang=label,
+                    confidence=segment_confidence(
+                        getattr(part, "avg_logprob", None),
+                        getattr(part, "compression_ratio", None), text, label),
                 )
             )
         done += c_end - c_start

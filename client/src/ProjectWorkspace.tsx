@@ -175,8 +175,9 @@ const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 /** Source choices: "auto" lets ElevenLabs detect the spoken language. */
 export const SOURCE_LANGUAGES = [{ code: 'auto', name: 'Auto-detect' }, ...LANGUAGES];
 
-/** Rough ElevenLabs dubbing rate, per minute, per language. */
-const CREDITS_PER_MIN_PER_LANG = 3000;
+/** ElevenLabs lists Dubbing v2 (the model this app uses) at 13,500 credits per minute
+ *  per language. Keep in step with _CREDITS_PER_SEC_PER_LANG (225/sec) in the server. */
+const CREDITS_PER_MIN_PER_LANG = 13500;
 
 const LANG_NAMES: Record<string, string> = Object.fromEntries(
   SOURCE_LANGUAGES.map((l) => [l.code, l.name])

@@ -72,6 +72,9 @@ class TranscriptSegment(BaseModel):
     # Spoken language of this segment, when something has worked it out
     # (local transcription, or a script check). Dubbing transcripts omit it.
     lang: Optional[str] = None
+    # How far to trust source_text, 0..1, when the speech model could tell
+    # (None = unknown). Low values are shown greyed out.
+    confidence: Optional[float] = None
 
 
 # ---------------------------------------------------------------------------
@@ -269,6 +272,12 @@ class ProjectResponse(BaseModel):
     video_size: Optional[int] = None
     has_video: bool = False
     last_job_id: Optional[str] = None
+    # For the project list: where the work stands.
+    transcript_status: str = "none"  # none | running | done | failed
+    transcript_engine: Optional[str] = None
+    transcript_langs: list[str] = []  # languages found, most speech first
+    dub_status: str = "none"  # none | running | awaiting_approval | completed | failed | cancelled
+    dub_langs: list[str] = []  # target languages finished in the last dub
     created_at: str
     updated_at: str
 

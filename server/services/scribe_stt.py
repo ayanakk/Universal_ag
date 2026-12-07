@@ -8,6 +8,7 @@ script of their words and split where the script changes.
 
 from __future__ import annotations
 
+import math
 import os
 import uuid
 from typing import Callable, Optional
@@ -46,6 +47,12 @@ def word_lang(text: str, allowed: Optional[list[str]]) -> Optional[str]:
     return langdetect.resolve_lang(text)
 
 
+def _confidence(words: list[dict]) -> Optional[float]:
+    """Mean word probability from Scribe's per-word log-probabilities, if sent."""
+    probs = [math.exp(w["logprob"]) for w in words if isinstance(w.get("logprob"), (int, float))]
+    return round(sum(probs) / len(probs), 2) if probs else None
+
+
 def group_words(
     words: list[dict], allowed: Optional[list[str]] = None, with_text: bool = True
 ) -> list[TranscriptSegment]:
@@ -66,6 +73,7 @@ def group_words(
                     end_s=round(cur[-1]["end"], 3),
                     source_text=text if with_text else None,
                     lang=cur_lang or langdetect.UNKNOWN,
+                    confidence=_confidence(cur),
                 )
             )
         cur, cur_lang = [], None
@@ -84,7 +92,8 @@ def group_words(
             switched = lang is not None and cur_lang is not None and lang != cur_lang
             if gap > PAUSE_S or switched or w["end"] - cur[0]["start"] > MAX_SEGMENT_S:
                 flush()
-        entry = {"text": (pending_space if cur else "") + w["text"], "start": w["start"], "end": w["end"]}
+        entry = {"text": (pending_space if cur else "") + w["text"], "start": w["start"], "end": w["end"],
+                 "logprob": w.get("logprob")}
         pending_space = ""
         cur.append(entry)
         if cur_lang is None:

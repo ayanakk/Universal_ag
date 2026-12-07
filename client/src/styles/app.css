@@ -1536,3 +1536,18 @@ button:disabled {
 
 .modelpick { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .modelpick select { padding: 6px 8px; background: var(--panel); border: 1px solid var(--rule); color: var(--ink); font-size: 12.5px; }
+
+.cost { margin: 0; padding: 6px 10px; font-family: var(--mono); font-size: 11.5px; border-left: 3px solid var(--signal); background: var(--signal-wash); }
+.cost[data-free='true'] { border-left-color: #1f8a5b; background: rgba(31, 138, 91, 0.09); }
+
+.line[data-low='true'] > span:last-child { opacity: 0.45; font-style: italic; }
+
+.statusrows { display: flex; flex-direction: column; gap: 4px; margin: 4px 0; padding: 8px 0; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+.statusrow { display: flex; align-items: baseline; gap: 8px; font-size: 12.5px; }
+.statusrow b { width: 72px; font-weight: 600; }
+.statusrow span:last-child { color: var(--ink-mute); }
+.statusrow .mark { width: 14px; text-align: center; font-family: var(--mono); }
+.statusrow[data-state='done'] .mark { color: #1f8a5b; }
+.statusrow[data-state='running'] .mark { color: var(--signal); }
+.statusrow[data-state='bad'] .mark { color: var(--alert); }
+.statusrow[data-state='todo'] .mark { color: var(--ink-mute); }

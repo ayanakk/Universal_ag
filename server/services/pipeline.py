@@ -59,9 +59,12 @@ _MERGE_LIMIT = asyncio.Semaphore(2)
 _FANOUT_START = 40
 _FANOUT_SPAN = 57
 
-# Approximate credits consumed per second of video, per target language.
-# Derived from observed usage: 35,279 credits for 174 seconds = ~202 credits/sec.
-_CREDITS_PER_SEC_PER_LANG = 202
+# Credits consumed per second of video, per target language. ElevenLabs'
+# pricing page lists Dubbing v2 (DUBBING_MODEL) at 13,500 credits per minute per
+# language = 225/sec. One observed run used 35,279 credits for 174 s (~202/sec),
+# so this slightly over-estimates, which is the safe side for a spend preview.
+# The frontend uses the same figure (CREDITS_PER_MIN_PER_LANG).
+_CREDITS_PER_SEC_PER_LANG = 225
 
 # How long (seconds) to wait for the user to approve before auto-failing.
 _APPROVAL_TIMEOUT_S = 600  # 10 minutes

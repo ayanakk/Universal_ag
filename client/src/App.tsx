@@ -4,6 +4,18 @@ import ProjectWorkspace, { COMMON_TARGETS, LANGUAGES, MAX_TARGETS, SOURCE_LANGUA
 
 const langName = (code: string) => SOURCE_LANGUAGES.find((l) => l.code === code)?.name ?? code;
 
+const STATE_MARK = { done: '✓', running: '…', bad: '✕', todo: '○' } as const;
+
+function StatusRow({ label, state, text }: { label: string; state: keyof typeof STATE_MARK; text: string }) {
+  return (
+    <div className="statusrow" data-state={state}>
+      <span className="mark" aria-hidden>{STATE_MARK[state]}</span>
+      <b>{label}</b>
+      <span>{text}</span>
+    </div>
+  );
+}
+
 function NewProjectForm({ onCreated, onCancel }: { onCreated: (p: Project) => void; onCancel?: () => void }) {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -189,8 +201,25 @@ export default function App() {
                   </span>
                   <span className="readout">
                     {p.has_video ? `🎞 ${p.video_filename}` : 'No video yet'}
-                    {p.last_job_id ? ' · dubbed before' : ''}
                   </span>
+                  <div className="statusrows">
+                    <StatusRow label="Video" state={p.has_video ? 'done' : 'todo'}
+                      text={p.has_video ? 'Added' : 'Not added'} />
+                    <StatusRow label="Transcript"
+                      state={p.transcript_status === 'done' ? 'done' : p.transcript_status === 'running' ? 'running'
+                        : p.transcript_status === 'failed' ? 'bad' : 'todo'}
+                      text={p.transcript_status === 'done'
+                        ? `${p.transcript_langs.map(langName).join(' + ') || 'No speech'}${p.transcript_engine ? ` · ${p.transcript_engine === 'elevenlabs' ? 'ElevenLabs' : 'Whisper'}` : ''}`
+                        : p.transcript_status === 'running' ? 'Running…'
+                        : p.transcript_status === 'failed' ? 'Failed' : 'Not done'} />
+                    <StatusRow label="Dub"
+                      state={p.dub_status === 'completed' ? 'done' : p.dub_status === 'running' || p.dub_status === 'awaiting_approval' ? 'running'
+                        : p.dub_status === 'failed' ? 'bad' : 'todo'}
+                      text={p.dub_status === 'completed' ? `Done${p.dub_langs.length ? ` · ${p.dub_langs.map(langName).join(', ')}` : ''}`
+                        : p.dub_status === 'running' ? 'Running…'
+                        : p.dub_status === 'awaiting_approval' ? 'Waiting for your approval'
+                        : p.dub_status === 'failed' ? 'Failed' : p.dub_status === 'cancelled' ? 'Cancelled' : 'Not started'} />
+                  </div>
                   <span className="readout">Updated {new Date(p.updated_at).toLocaleString()}</span>
                   <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
                     <button type="button" className="again" onClick={() => open(p.id)}>Open</button>

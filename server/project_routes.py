@@ -41,9 +41,34 @@ def _error(status: int, message: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={"error": message})
 
 
+def _progress_summary(p: dict[str, Any]) -> dict[str, Any]:
+    """Transcript and dub state in a form the project list can show."""
+    a = p.get("analysis") or {}
+    status = a.get("status") or "none"
+    secs: dict[str, float] = {}
+    if status == "done":
+        for r in a.get("ranges", []):
+            secs[r["lang"]] = secs.get(r["lang"], 0.0) + (r["end"] - r["start"])
+    dub, dub_langs = "none", []
+    job = get_job(p["last_job_id"]) if p.get("last_job_id") else None
+    if job:
+        v = job.status.value
+        dub = v if v in _TERMINAL else "awaiting_approval" if v == "awaiting_approval" else "running"
+        dub_langs = [o.lang for o in job.completed_outputs()]
+    return {
+        "transcript_status": status,
+        "transcript_engine": a.get("engine") if status == "done" else None,
+        "transcript_langs": sorted(secs, key=lambda l: -secs[l]),
+        "dub_status": dub,
+        "dub_langs": dub_langs,
+    }
+
+
 def _to_response(p: dict[str, Any]) -> ProjectResponse:
     has_video = bool(p["video_path"] and os.path.isfile(p["video_path"]))
+    extra = _progress_summary(p)
     return ProjectResponse(
+        **extra,
         **{k: p[k] for k in (
             "id", "name", "description", "source_lang", "target_langs", "spoken_langs", "subtitles",
             "output_type", "start_time", "end_time", "source_url", "video_filename",

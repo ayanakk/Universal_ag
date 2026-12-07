@@ -249,6 +249,10 @@ be changed per range. The result is saved with the project.
   writes each language in its own script, so its segments are labelled from the script of
   their words and split where it changes (Arabic quotes inside Malayalam become their own
   ranges). Your choice is remembered in the browser and recorded with the transcript.
+- **Confidence:** each transcribed line carries a 0 to 1 trust score (Whisper's token
+  probability, capped low for repetitive output or text in a script the language is not
+  written in; Scribe's word probabilities when sent). Lines under 0.5 are greyed and
+  italic with an "unsure" tag, and the panel says how many.
 - **Spoken in this video** (above the transcript): add the languages you expect
   (e.g. Malayalam + Arabic). Whisper then chooses only among those for each chunk,
   which stops it guessing Hindi or Sinhala. Leave it empty for any language.
@@ -310,3 +314,20 @@ finishes first) and brings back the previous transcript, if there was one.
 | `POST /api/projects/{id}/video/url/info` | `{url}` title, duration and available `qualities`. |
 | `POST /api/projects/{id}/video/trim` | `{start?, end?}` trim the saved video. |
 | `POST /api/projects/{id}/transcribe/cancel` | Stop a running transcription. |
+
+
+## Dubbing credit estimate
+
+The spend preview and the approval dialog use the same rate: 13,500 credits per minute
+per language (225 per second), the figure ElevenLabs lists for Dubbing v2, the model this
+app uses. One observed run cost slightly less (about 202 per second), so the preview errs
+high. Through the API ElevenLabs bills dollars per minute instead (v2 about $2.20), and
+creating a dubbing project charges the first language up front. Constants:
+`_CREDITS_PER_SEC_PER_LANG` in `server/services/pipeline.py` and `CREDITS_PER_MIN_PER_LANG`
+in `client/src/ProjectWorkspace.tsx`; change both together.
+
+## Project list
+
+Each project card shows three steps: Video (added or not), Transcript (languages found
+and engine, or running/failed) and Dub (done with its languages, running, waiting for
+approval, failed or not started). The list refreshes when you come back to it.

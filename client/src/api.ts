@@ -14,6 +14,11 @@ export type Project = {
   video_size: number | null;
   has_video: boolean;
   last_job_id: string | null;
+  transcript_status: 'none' | 'running' | 'done' | 'failed';
+  transcript_engine: string | null;
+  transcript_langs: string[];
+  dub_status: 'none' | 'running' | 'awaiting_approval' | 'completed' | 'failed' | 'cancelled';
+  dub_langs: string[];
   created_at: string;
   updated_at: string;
 };
@@ -32,6 +37,8 @@ export type AnalysisSegment = {
   end_s: number;
   source_text: string | null;
   lang: string | null;
+  /** 0..1 trust in the text; absent when the engine could not say. */
+  confidence?: number | null;
 };
 
 export type LangRange = {

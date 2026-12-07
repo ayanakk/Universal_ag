@@ -26,6 +26,15 @@ export type Selection = {
   all: boolean; // everything ticked: the whole video is dubbed as before
 };
 
+/** ElevenLabs lists Scribe at about this price per hour of audio; plans differ, so it is an estimate. */
+const SCRIBE_USD_PER_HOUR = 0.4;
+
+/** Lines the speech model was not sure about are shown greyed out. Keep in step with LOW_CONFIDENCE (server). */
+const LOW_CONFIDENCE = 0.5;
+const isLow = (c?: number | null) => c != null && c < LOW_CONFIDENCE;
+
+const money = (usd: number) => (usd < 0.01 ? 'less than $0.01' : `$${usd.toFixed(2)}`);
+
 const PALETTE = ['#2733de', '#1f8a5b', '#c0661a', '#8a2fb0', '#b0264f', '#0f7f8c', '#6b7a1c'];
 const UNKNOWN_COLOR = '#8b929b';
 
@@ -432,7 +441,10 @@ export default function LanguageTimeline({
               )}
             </label>
           ) : (
-            <p className="readout">Sent to ElevenLabs and billed per hour of audio. Needs Speech-to-Text on your API key.</p>
+            <p className="readout">
+              Sent to ElevenLabs and billed per hour of audio (the whole video, silence included).
+              Needs Speech-to-Text on your API key.
+            </p>
           )}
 
           <label className="modelpick">
@@ -446,6 +458,14 @@ export default function LanguageTimeline({
             </select>
             <span className="readout">e.g. a few Arabic words inside Malayalam stay Malayalam.</span>
           </label>
+
+          <p className="cost" data-free={engine === 'whisper'}>
+            {engine === 'whisper'
+              ? 'Estimated cost: free (runs on this computer)'
+              : duration > 0
+                ? `Estimated cost: about ${money((duration / 3600) * SCRIBE_USD_PER_HOUR)} · ${clock(duration)} of audio at about $${SCRIBE_USD_PER_HOUR.toFixed(2)}/hour`
+                : 'Estimated cost: about $0.40 per hour of audio'}
+          </p>
 
           <div className="radios" role="radiogroup" aria-label="What to produce">
             {([
@@ -514,6 +534,13 @@ export default function LanguageTimeline({
             </div>
           )}
 
+          {done && done.with_text !== false && done.segments.some((s) => isLow(s.confidence)) && (
+            <p className="readout">
+              {done.segments.filter((s) => isLow(s.confidence)).length} of {done.segments.length} lines are greyed
+              out: the engine was not sure of them, so the text may be wrong.
+            </p>
+          )}
+
           {done && done.with_text !== false && (
             <div ref={listRef} className="stage-lines">
               {done.segments.map((s) => {
@@ -525,10 +552,13 @@ export default function LanguageTimeline({
                     onClick={() => onSeek(s.start_s)}
                     className="line"
                     data-active={active}
+                    data-low={isLow(s.confidence)}
+                    title={isLow(s.confidence) ? 'Low confidence — this text may be wrong' : undefined}
                     style={{ borderLeftColor: colorOf(s.lang ?? 'und') }}
                   >
                     <span className="readout">
                       {clock(s.start_s)} · {label(s.lang ?? 'und')}
+                      {isLow(s.confidence) && ' · unsure'}
                     </span>
                     <span dir="auto">{s.source_text}</span>
                   </div>

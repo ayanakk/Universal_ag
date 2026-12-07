@@ -582,3 +582,74 @@ def test_route_applies_min_run_and_validates(client, tiny_video, monkeypatch):
     client.post(f"/api/projects/{pid}/transcribe")  # default: on
     assert [r["lang"] for r in client.get(f"/api/projects/{pid}/analysis").json()["ranges"]] == ["ml"]
     assert client.post(f"/api/projects/{pid}/transcribe", json={"min_run": 99}).status_code == 400
+
+
+# ---- confidence and the project list summary --------------------------------
+
+def test_confidence_flags_garbage():
+    from server.services.whisper_stt import segment_confidence as conf
+    import math
+    assert conf(math.log(0.9), 1.2, "കാരുണ്യവാനായ", "ml") == pytest.approx(0.9, abs=0.01)
+    assert conf(math.log(0.9), 3.1, "കാരുണ്യവാനായ", "ml") == 0.2        # repetitive output
+    assert conf(math.log(0.9), 1.2, "महताया अनिग्रह", "ml") == 0.2        # Devanagari for a Malayalam label
+    assert conf(math.log(0.9), 1.2, "hello there", "en") == pytest.approx(0.9, abs=0.01)
+    assert conf(None, None, "x", "en") == 0.5                             # model gave nothing
+
+
+def test_scribe_confidence_from_word_logprobs():
+    from server.services.scribe_stt import group_words
+    import math
+    words = [{**_w("hello", 0, 1), "logprob": math.log(0.8)}, {**_w("world", 1, 2), "logprob": math.log(0.6)}]
+    assert group_words(words)[0].confidence == pytest.approx(0.7, abs=0.01)
+    assert group_words([_w("hello", 0, 1)])[0].confidence is None
+
+
+def test_whisper_segments_carry_confidence(tmp_path, monkeypatch):
+    import wave
+    import numpy as np
+    import faster_whisper.vad as vad
+    from server.services import whisper_stt as w
+
+    wav = tmp_path / "a.wav"
+    with wave.open(str(wav), "wb") as f:
+        f.setnchannels(1); f.setsampwidth(2); f.setframerate(16000)
+        f.writeframes(np.zeros(16000 * 5, dtype="int16").tobytes())
+
+    class Part:
+        start, end, text, avg_logprob, compression_ratio = 0.0, 1.0, "महताया", -0.1, 1.0
+
+    class Fake:
+        def detect_language(self, chunk): return "ml", 1.0, [("ml", 1.0)]
+        def transcribe(self, chunk, language=None, **kw): return [Part()], None
+
+    monkeypatch.setattr(w, "_load_model", lambda name=None: Fake())
+    monkeypatch.setattr(vad, "get_speech_timestamps", lambda a, o=None: [{"start": 0, "end": 32000}])
+    seg = w._transcribe_blocking(str(wav), None)[0]
+    assert seg.lang == "ml" and seg.confidence == 0.2
+
+
+def test_project_list_shows_transcript_and_dub_state(client, tiny_video, monkeypatch):
+    import server.project_routes as pr
+    pid = _project_with_video(client, tiny_video)
+    p = client.get(f"/api/projects/{pid}").json()
+    assert (p["transcript_status"], p["dub_status"], p["dub_langs"]) == ("none", "none", [])
+
+    import server.db as db
+    db.update_project(pid, analysis={"status": "done", "engine": "elevenlabs", "ranges": [
+        {"lang": "ml", "start": 0, "end": 30}, {"lang": "ar", "start": 30, "end": 40}, {"lang": "ml", "start": 40, "end": 50}]})
+    p = client.get("/api/projects").json()[0]
+    assert (p["transcript_status"], p["transcript_engine"], p["transcript_langs"]) == ("done", "elevenlabs", ["ml", "ar"])
+
+    from server.models import Job, JobStatus, LanguageOutput, LanguageOutputStatus
+    from server.services import pipeline
+    job = Job(id="j1", status=JobStatus.COMPLETED, outputs=[
+        LanguageOutput(lang="en", status=LanguageOutputStatus.COMPLETED, output_path="/x"),
+        LanguageOutput(lang="hi", status=LanguageOutputStatus.FAILED)])
+    pipeline._jobs["j1"] = job
+    db.update_project(pid, last_job_id="j1")
+    p = client.get(f"/api/projects/{pid}").json()
+    assert (p["dub_status"], p["dub_langs"]) == ("completed", ["en"])
+    job.status = JobStatus.DUBBING
+    assert client.get(f"/api/projects/{pid}").json()["dub_status"] == "running"
+    job.status = JobStatus.AWAITING_APPROVAL
+    assert client.get(f"/api/projects/{pid}").json()["dub_status"] == "awaiting_approval"
